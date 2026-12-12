@@ -110,7 +110,7 @@ is a list, not a single value.
 | Constant | Value | Where |
 |---|---|---|
 | Service name | `_anvil._udp` | LAN and Aware, identically |
-| Default LAN port | 47820 | advertised, not assumed |
+| Usual LAN port | 47820 | the next free one if taken; always advertised, never assumed |
 | Media header | 23 bytes | [packet-format.md](packet-format.md) |
 | AEAD tag | 16 bytes | ChaCha20-Poly1305 |
 | Frame duration | 20 ms | Opus, 48 kHz mono |

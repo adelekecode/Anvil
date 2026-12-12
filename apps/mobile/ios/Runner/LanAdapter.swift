@@ -31,6 +31,7 @@ final class LanAdapter: NSObject, NetServiceDelegate {
     private let emit: (PlatformEvent) -> Void
     private var browser: NWBrowser?
     private var advertisedService: NetService?
+    private var port: Int?
     private let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
     private let queue = DispatchQueue(label: "dev.anvil.lan")
     private var services: [String: NWEndpoint] = [:]
@@ -104,13 +105,24 @@ final class LanAdapter: NSObject, NetServiceDelegate {
         handles.forEach { emit(.peerAdvertisementLost(kind: "lan", handle: $0)) }
     }
 
+    /// Which port the QUIC listener got, which is not always the same one.
+    func setPort(_ port: Int) {
+        self.port = port
+    }
+
     func advertise(_ payload: Data) {
         stopAdvertising()
+        guard let port else {
+            // Announcing a port nobody is listening on would only waste the
+            // other person's time.
+            NSLog("Anvil: nothing to advertise before the listener has a port")
+            return
+        }
         let service = NetService(
             domain: "local.",
             type: "\(Self.serviceType).",
             name: "",
-            port: Int32(Self.quicPort)
+            port: Int32(port)
         )
         service.delegate = self
         let encoded = Data(payload.base64EncodedString().utf8)
@@ -141,16 +153,24 @@ final class LanAdapter: NSObject, NetServiceDelegate {
         services[handle] = result.endpoint
         pendingPayloads[handle] = payload
         guard case let .service(name, type, domain, _) = result.endpoint else { return }
-        let resolver = NetService(domain: domain, type: type, name: name)
-        resolver.delegate = self
-        resolvers[handle] = resolver
-        resolver.resolve(withTimeout: 5)
+        // NetService reports through the run loop of the thread that creates it.
+        // This is a dispatch queue, whose threads do not run one, so a resolver
+        // made here never answers and the peer is silently never reported.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let resolver = NetService(domain: domain, type: type, name: name)
+            resolver.delegate = self
+            self.queue.async { self.resolvers[handle] = resolver }
+            resolver.resolve(withTimeout: 5)
+        }
     }
 
     private func lost(_ result: NWBrowser.Result) {
         let handle = Self.handle(for: result.endpoint)
         services.removeValue(forKey: handle)
-        resolvers.removeValue(forKey: handle)?.stop()
+        if let resolver = resolvers.removeValue(forKey: handle) {
+            DispatchQueue.main.async { resolver.stop() }
+        }
         pendingPayloads.removeValue(forKey: handle)
         emit(.peerAdvertisementLost(kind: "lan", handle: handle))
     }
@@ -170,19 +190,32 @@ final class LanAdapter: NSObject, NetServiceDelegate {
 
     private static let serviceType = "_anvil._udp"
     private static let txtKey = "anvil"
-    private static let quicPort = 47_820
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         let handle = Self.handle(name: sender.name, type: sender.type, domain: sender.domain)
-        guard let payload = pendingPayloads[handle],
-              let data = sender.addresses?.first,
+        // The QUIC listener is IPv4 only. If just IPv6 has resolved so far, this
+        // is called again when the rest arrives.
+        guard let data = sender.addresses?.first(where: Self.isIPv4),
               let address = Self.socketAddress(data, port: sender.port)
         else { return }
-        emit(.peerAdvertised(kind: "lan", handle: handle, address: address, payload: payload))
+        // Called on the main run loop; the adapter's state lives on its queue.
+        queue.async { [weak self] in
+            guard let self, let payload = self.pendingPayloads[handle] else { return }
+            self.emit(
+                .peerAdvertised(kind: "lan", handle: handle, address: address, payload: payload)
+            )
+        }
     }
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
         NSLog("Anvil: Bonjour resolve failed for \(sender.name): \(errorDict)")
+    }
+
+    private static func isIPv4(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            raw.baseAddress?.assumingMemoryBound(to: sockaddr.self).pointee.sa_family
+                == sa_family_t(AF_INET)
+        }
     }
 
     private static func socketAddress(_ data: Data, port: Int) -> String? {

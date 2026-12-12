@@ -97,6 +97,60 @@ struct PendingJoin {
     requested_at: Monotonic,
 }
 
+/// The single key generation of a direct call. Two people cannot change the
+/// membership of their own call, so there is never a second one.
+#[cfg(feature = "crypto")]
+const CALL_EPOCH: crate::Epoch = crate::Epoch(0);
+
+/// Routing id carried by a direct call's media, in place of a room's.
+///
+/// Both ends derive the same value with nothing extra on the wire. It only
+/// sorts packets; what proves a packet belongs to the call is its key.
+#[cfg(all(feature = "crypto", feature = "opus"))]
+fn call_route_id(a: PeerId, b: PeerId) -> u32 {
+    a.route_id() ^ b.route_id()
+}
+
+/// Authenticate and decrypt one media packet.
+#[cfg(all(feature = "crypto", feature = "opus"))]
+fn open_media(
+    keys: &mut SenderKeyManager,
+    sender: PeerId,
+    packet: &crate::protocol::MediaPacket,
+) -> crate::Result<Vec<u8>> {
+    keys.open(
+        sender,
+        crate::Epoch(u64::from(packet.header.epoch)),
+        packet.header.sequence,
+        &packet.ciphertext,
+        &packet.header.associated_data(),
+    )
+}
+
+/// Encrypt one encoded frame into a datagram under this device's own key.
+#[cfg(all(feature = "crypto", feature = "opus"))]
+fn seal_media(
+    keys: &mut SenderKeyManager,
+    local: PeerId,
+    route_id: u32,
+    epoch: crate::Epoch,
+    timestamp: crate::MediaTimestamp,
+    payload: &[u8],
+) -> crate::Result<Vec<u8>> {
+    let _ = keys.own_key_for_epoch(epoch);
+    let header = crate::protocol::MediaHeader::new(
+        crate::protocol::PacketType::Media,
+        route_id,
+        local.route_id(),
+        0,
+        keys.take_sequence(),
+        timestamp,
+        epoch,
+    );
+    let ciphertext = keys.seal(payload, &header.associated_data())?;
+    Ok(crate::protocol::MediaPacket::new(header, ciphertext).encode())
+}
+
 /// Something the host asks the engine to do (§8).
 #[derive(Debug)]
 #[non_exhaustive]
@@ -263,6 +317,12 @@ pub struct Engine {
     pending_join_requests: std::collections::HashMap<PeerId, PendingJoin>,
     #[cfg(feature = "crypto")]
     keys: SenderKeyManager,
+    /// Media keys for the current direct call, separate from the room's.
+    ///
+    /// Fresh for every call and dropped when it ends, so nothing recorded from
+    /// one call opens under another's keys.
+    #[cfg(feature = "crypto")]
+    call_keys: Option<SenderKeyManager>,
     relay_monitor: Option<RelayMonitor>,
 
     vad: VoiceActivityDetector,
@@ -338,6 +398,8 @@ impl Engine {
             pending_join_code: None,
             #[cfg(feature = "crypto")]
             pending_join_requests: std::collections::HashMap::new(),
+            #[cfg(feature = "crypto")]
+            call_keys: None,
             relay_monitor: None,
             jitter: std::collections::HashMap::new(),
             #[cfg(feature = "opus")]
@@ -502,6 +564,11 @@ impl Engine {
     pub fn tick(&mut self) {
         let now = self.clock.now();
 
+        // Someone we have a live link to is still nearby, whether or not their
+        // advertisement has been repeated lately. Discovery mostly is not.
+        for peer in self.transport.reachable_peers() {
+            self.peers.still_here(peer, now);
+        }
         for peer in self.peers.expire(now, crate::discovery::PEER_TTL) {
             if let Some(peer_id) = peer.peer_id {
                 self.sink.emit(Event::PeerLost { peer_id });
@@ -648,9 +715,12 @@ impl Engine {
         self.set_state(AppState::Leaving);
         self.relay_monitor = None;
         self.room_identity = None;
-        self.jitter.clear();
-        let _ = self.platform.stop_capture();
-        let _ = self.platform.stop_playback();
+        // A direct call in progress owns the audio now; leave it running.
+        if !self.call.is_active() {
+            self.jitter.clear();
+            let _ = self.platform.stop_capture();
+            let _ = self.platform.stop_playback();
+        }
 
         self.sink.emit(Event::RoomLeft { room_id: room.room_id, reason: "left".into() });
         self.set_state(AppState::Idle);
@@ -911,11 +981,14 @@ impl Engine {
                 self.call = state;
                 self.announce_call();
                 #[cfg(feature = "crypto")]
-                if let Err(error) =
-                    self.send_control(peer_id, crate::crypto::AppControl::CallRequest)
                 {
-                    self.emit_error("call", &error);
-                    self.finish_remote_call(CallEnded::Unreachable);
+                    let (key, salt) = self.own_call_key();
+                    if let Err(error) = self
+                        .send_control(peer_id, crate::crypto::AppControl::CallRequest { key, salt })
+                    {
+                        self.emit_error("call", &error);
+                        self.finish_remote_call(CallEnded::Unreachable);
+                    }
                 }
             }
             Err(e) => self.emit_error_message("call", e.to_string()),
@@ -931,13 +1004,11 @@ impl Engine {
                 self.announce_call();
                 #[cfg(feature = "crypto")]
                 if let Some(peer) = peer {
-                    if let Err(error) =
-                        self.send_control(peer, crate::crypto::AppControl::CallAccept)
-                    {
-                        self.emit_error("call", &error);
-                    }
+                    self.send_call_accept(peer);
                 }
-                self.start_audio();
+                #[cfg(not(feature = "crypto"))]
+                let _ = peer;
+                self.start_call_audio();
             }
             Err(e) => self.emit_error_message("call", e.to_string()),
         }
@@ -963,11 +1034,65 @@ impl Engine {
         self.call = state;
 
         if let Some(reason) = ended {
-            let _ = self.platform.stop_capture();
-            let _ = self.platform.stop_playback();
+            #[cfg(feature = "crypto")]
+            {
+                self.call_keys = None;
+            }
+            self.reset_playout();
+            // The call may have been taken from inside a room, which gets the
+            // microphone and speaker back.
+            if self.room.is_none() {
+                let _ = self.platform.stop_capture();
+                let _ = self.platform.stop_playback();
+            }
             self.sink.emit(Event::CallFinished { peer_id, reason });
             self.announce_call();
         }
+    }
+
+    /// This device's media key for the current call, created on first use.
+    #[cfg(feature = "crypto")]
+    fn own_call_key(&mut self) -> ([u8; 32], [u8; 12]) {
+        let local = self.local_peer_id;
+        self.call_keys
+            .get_or_insert_with(|| SenderKeyManager::new(local))
+            .own_key_for_epoch(CALL_EPOCH)
+    }
+
+    /// Install the other party's media key for the current call.
+    #[cfg(feature = "crypto")]
+    fn install_call_key(&mut self, peer: PeerId, key: [u8; 32], salt: [u8; 12]) {
+        let local = self.local_peer_id;
+        self.call_keys
+            .get_or_insert_with(|| SenderKeyManager::new(local))
+            .install_member_material(peer, CALL_EPOCH, key, salt);
+    }
+
+    #[cfg(feature = "crypto")]
+    fn send_call_accept(&mut self, peer: PeerId) {
+        let (key, salt) = self.own_call_key();
+        if let Err(error) =
+            self.send_control(peer, crate::crypto::AppControl::CallAccept { key, salt })
+        {
+            self.emit_error("call", &error);
+        }
+    }
+
+    /// Hand the microphone and speaker to a call that has just connected.
+    fn start_call_audio(&mut self) {
+        self.reset_playout();
+        self.start_audio();
+    }
+
+    /// Forget buffered audio when the speaker changes hands.
+    ///
+    /// A call and a room can carry the same person on unrelated sequence
+    /// numbers, and a stream that was on hold resumes far ahead of where it
+    /// stopped. Either would otherwise be played as one long burst of loss.
+    fn reset_playout(&mut self) {
+        self.jitter.clear();
+        #[cfg(feature = "opus")]
+        self.decoders.clear();
     }
 
     fn announce_call(&self) {
@@ -1144,10 +1269,15 @@ impl Engine {
                 }) {
                     return;
                 }
+                let fingerprint = advertisement.advertisement.fingerprint;
+                let hosted = self.peers.get(&fingerprint).and_then(|peer| peer.room_hint);
                 let outcome = self.peers.observe(&advertisement, now);
-                if let Some(peer) = self.peers.get(&advertisement.advertisement.fingerprint) {
-                    // Emit once per peer, not once per path (§65).
-                    if outcome != crate::discovery::SightingOutcome::Refreshed {
+                if let Some(peer) = self.peers.get(&fingerprint) {
+                    // Emit once per peer, not once per path (§65), and again
+                    // when they open or close a room.
+                    if outcome != crate::discovery::SightingOutcome::Refreshed
+                        || peer.room_hint != hosted
+                    {
                         self.sink.emit(Event::PeerDiscovered { peer: peer.clone() });
                     }
                 }
@@ -1279,10 +1409,24 @@ impl Engine {
 
     #[cfg(all(feature = "crypto", feature = "opus"))]
     fn accept_media_packet(&mut self, mut packet: crate::protocol::MediaPacket) {
+        if packet.header.packet_type != crate::protocol::PacketType::Media {
+            return;
+        }
+        let call_peer = if self.call.is_active() { self.call.peer() } else { None };
+        if let Some(peer) = call_peer {
+            if packet.header.room_route_id == call_route_id(self.local_peer_id, peer) {
+                let opened = self
+                    .call_keys
+                    .as_mut()
+                    .ok_or_else(|| crate::CryptoError::UnknownEpoch(CALL_EPOCH).into())
+                    .and_then(|keys| open_media(keys, peer, &packet));
+                self.buffer_media(peer, &packet.header, opened);
+                return;
+            }
+        }
+
         let Some(room) = self.room.as_ref() else { return };
-        if packet.header.room_route_id != room.room_id.route_id()
-            || packet.header.packet_type != crate::protocol::PacketType::Media
-        {
+        if packet.header.room_route_id != room.room_id.route_id() {
             return;
         }
         let members: Vec<PeerId> = room.participants.keys().copied().collect();
@@ -1307,25 +1451,42 @@ impl Engine {
             }
         }
 
-        let aad = packet.header.associated_data();
-        let plaintext = match self.keys.open(
-            sender,
-            crate::Epoch(u64::from(packet.header.epoch)),
-            packet.header.sequence,
-            &packet.ciphertext,
-            &aad,
-        ) {
-            Ok(plaintext) => plaintext,
+        // A direct call puts the room on hold: keep forwarding for everyone
+        // else, but do not talk over the call.
+        if call_peer.is_some() {
+            return;
+        }
+
+        let opened = open_media(&mut self.keys, sender, &packet);
+        self.buffer_media(sender, &packet.header, opened);
+    }
+
+    /// Queue one authenticated frame for playout, or drop a forged one.
+    #[cfg(all(feature = "crypto", feature = "opus"))]
+    fn buffer_media(
+        &mut self,
+        sender: PeerId,
+        header: &crate::protocol::MediaHeader,
+        opened: crate::Result<Vec<u8>>,
+    ) {
+        let payload = match opened {
+            Ok(payload) => payload,
             Err(error) => {
+                match error {
+                    crate::Error::Crypto(crate::CryptoError::ReplayRejected) => {
+                        self.counters.packets_rejected_replay += 1;
+                    }
+                    _ => self.counters.packets_rejected_auth += 1,
+                }
                 tracing::trace!(%error, %sender, "unauthenticated media discarded");
                 return;
             }
         };
         let frame = crate::audio::EncodedFrame {
-            payload: plaintext,
-            sequence: packet.header.sequence,
-            timestamp: packet.header.timestamp,
-            talkspurt_start: packet.header.is_talkspurt_start(),
+            payload,
+            sequence: header.sequence,
+            timestamp: header.timestamp,
+            talkspurt_start: header.is_talkspurt_start(),
         };
         self.jitter
             .entry(sender)
@@ -1396,8 +1557,10 @@ impl Engine {
         established: crate::crypto::EstablishedSession,
     ) {
         let Some(fingerprint) = self.pending_paths.remove(&path) else { return };
-        self.secure_control
-            .insert(path, crate::crypto::SecureControl::new(established.session_key));
+        self.secure_control.insert(
+            path,
+            crate::crypto::SecureControl::new(established.send_key, established.receive_key),
+        );
         self.transport.confirm_peer(path, established.peer_id, self.clock.now());
         self.peers.confirm(fingerprint, established.peer_id, established.display_name.clone());
         self.record_authenticated_peer(
@@ -1444,19 +1607,21 @@ impl Engine {
     fn handle_app_control(&mut self, path: crate::PathId, message: crate::crypto::AppControl) {
         let Some(peer) = self.transport.peer_for_path(path) else { return };
         match message {
-            crate::crypto::AppControl::CallRequest => {
+            crate::crypto::AppControl::CallRequest { key, salt } => {
                 let now = self.clock.now();
                 if matches!(self.call, CallState::Outgoing { peer: current, .. } if current == peer)
                 {
+                    self.install_call_key(peer, key, salt);
                     self.call = self.call.resolve_glare(self.local_peer_id, peer, now);
                     if self.call.is_active() {
-                        let _ = self.send_control(peer, crate::crypto::AppControl::CallAccept);
-                        self.start_audio();
+                        self.send_call_accept(peer);
+                        self.start_call_audio();
                     }
                     self.announce_call();
                 } else {
                     match self.call.ring(peer, now) {
                         Ok(state) => {
+                            self.install_call_key(peer, key, salt);
                             self.call = state;
                             self.announce_call();
                         }
@@ -1466,14 +1631,26 @@ impl Engine {
                     }
                 }
             }
-            crate::crypto::AppControl::CallAccept => match self.call.accepted(self.clock.now()) {
-                Ok(state) => {
-                    self.call = state;
-                    self.announce_call();
-                    self.start_audio();
+            // Only the other party can answer, decline or end a call. Any
+            // authenticated device nearby can send these records.
+            crate::crypto::AppControl::CallAccept { .. }
+            | crate::crypto::AppControl::CallDecline
+            | crate::crypto::AppControl::CallEnd
+                if self.call.peer() != Some(peer) =>
+            {
+                tracing::debug!(%peer, "call control from outside the call ignored");
+            }
+            crate::crypto::AppControl::CallAccept { key, salt } => {
+                match self.call.accepted(self.clock.now()) {
+                    Ok(state) => {
+                        self.install_call_key(peer, key, salt);
+                        self.call = state;
+                        self.announce_call();
+                        self.start_call_audio();
+                    }
+                    Err(error) => self.emit_error_message("call", error.to_string()),
                 }
-                Err(error) => self.emit_error_message("call", error.to_string()),
-            },
+            }
             crate::crypto::AppControl::CallDecline => self.finish_remote_call(CallEnded::Declined),
             crate::crypto::AppControl::CallEnd => self.finish_remote_call(CallEnded::HungUp),
             crate::crypto::AppControl::Chat { id, body } => {
@@ -1666,7 +1843,7 @@ impl Engine {
     }
 
     fn on_captured_audio(&mut self, frame: &crate::audio::PcmFrame, now: Monotonic) {
-        if self.muted || self.room.is_none() {
+        if self.muted || (self.room.is_none() && !self.call.is_active()) {
             return;
         }
 
@@ -1716,40 +1893,52 @@ impl Engine {
                     return;
                 }
             };
-            let Some(room) = self.room.as_ref() else { return };
-            let room_id = room.room_id;
-            let epoch = room.epoch;
-            let relay = room.relay;
-            let members: Vec<PeerId> = room.participants.keys().copied().collect();
-            let topology = Topology::resolve(self.local_peer_id, &members, relay);
-            let routes = resolve_media(&topology, &members, self.local_peer_id, &self.transport);
-            if routes.is_empty() {
-                return;
+            // A connected call has the microphone to itself: what is said to
+            // one person must not also reach the room.
+            if self.call.is_active() {
+                self.send_call_voice(&payload, frame.timestamp);
+            } else {
+                self.send_room_voice(&payload, frame.timestamp);
             }
-            let _ = self.keys.own_key_for_epoch(epoch);
-            let header = crate::protocol::MediaHeader::new(
-                crate::protocol::PacketType::Media,
-                room_id.route_id(),
-                self.local_peer_id.route_id(),
-                0,
-                self.keys.take_sequence(),
-                frame.timestamp,
-                epoch,
-            );
-            let aad = header.associated_data();
-            let ciphertext = match self.keys.seal(&payload, &aad) {
-                Ok(ciphertext) => ciphertext,
-                Err(error) => {
-                    self.emit_error("crypto", &error);
-                    return;
-                }
-            };
-            let packet = crate::protocol::MediaPacket::new(header, ciphertext).encode();
-            for route in routes {
-                if let Err(error) = self.platform.send_datagram(route.path, &packet) {
-                    self.emit_error("transport", &error);
+        }
+    }
+
+    #[cfg(all(feature = "crypto", feature = "opus"))]
+    fn send_call_voice(&mut self, payload: &[u8], timestamp: crate::MediaTimestamp) {
+        let Some(peer) = self.call.peer() else { return };
+        let Some(path) = self.transport.active_path(peer).map(|path| path.id) else { return };
+        let Some(keys) = self.call_keys.as_mut() else { return };
+        let route_id = call_route_id(self.local_peer_id, peer);
+        match seal_media(keys, self.local_peer_id, route_id, CALL_EPOCH, timestamp, payload) {
+            Ok(packet) => match self.platform.send_datagram(path, &packet) {
+                Ok(()) => self.counters.packets_sent += 1,
+                Err(error) => self.emit_error("transport", &error),
+            },
+            Err(error) => self.emit_error("crypto", &error),
+        }
+    }
+
+    #[cfg(all(feature = "crypto", feature = "opus"))]
+    fn send_room_voice(&mut self, payload: &[u8], timestamp: crate::MediaTimestamp) {
+        let Some(room) = self.room.as_ref() else { return };
+        let route_id = room.room_id.route_id();
+        let epoch = room.epoch;
+        let members: Vec<PeerId> = room.participants.keys().copied().collect();
+        let topology = Topology::resolve(self.local_peer_id, &members, room.relay);
+        let routes = resolve_media(&topology, &members, self.local_peer_id, &self.transport);
+        if routes.is_empty() {
+            return;
+        }
+        match seal_media(&mut self.keys, self.local_peer_id, route_id, epoch, timestamp, payload) {
+            Ok(packet) => {
+                for route in routes {
+                    match self.platform.send_datagram(route.path, &packet) {
+                        Ok(()) => self.counters.packets_sent += 1,
+                        Err(error) => self.emit_error("transport", &error),
+                    }
                 }
             }
+            Err(error) => self.emit_error("crypto", &error),
         }
     }
 
@@ -1769,7 +1958,7 @@ impl Engine {
 
     #[cfg(feature = "opus")]
     fn play_audio_tick(&mut self, now: Monotonic) {
-        if self.room.is_none() || self.jitter.is_empty() {
+        if (self.room.is_none() && !self.call.is_active()) || self.jitter.is_empty() {
             return;
         }
         let config = self.opus_config();
@@ -1804,6 +1993,7 @@ impl Engine {
                     }
                 }
                 Playout::Concealed { .. } => {
+                    self.counters.frames_concealed += 1;
                     if let Some(decoder) = self.decoders.get_mut(peer) {
                         match decoder.decode_frame(None, false) {
                             Ok(audio) => decoded.push((
@@ -2257,9 +2447,11 @@ mod tests {
         );
         engine.transport.confirm_peer(path, remote, now);
         engine.transport.on_established(path, 1_200, now);
-        // The session key here is a test fixture; the engine only uses it to
-        // seal/open control records, and the test seals with the same key.
-        engine.secure_control.insert(path, crate::crypto::SecureControl::new([0xAB; 32]));
+        // Fixture keys: `encode_app_control` plays the peer, so its send key is
+        // this end's receive key.
+        engine
+            .secure_control
+            .insert(path, crate::crypto::SecureControl::new([0xCD; 32], [0xAB; 32]));
         path
     }
 
@@ -2398,10 +2590,10 @@ mod tests {
     }
 
     /// Build a valid encrypted control record carrying `message`, using the
-    /// same key the test's `secure_control` entry was constructed with.
+    /// key the test's `secure_control` entry expects from its peer.
     #[cfg(feature = "crypto")]
     fn encode_app_control(message: crate::crypto::AppControl) -> Vec<u8> {
-        let mut control = crate::crypto::SecureControl::new([0xAB; 32]);
+        let mut control = crate::crypto::SecureControl::new([0xAB; 32], [0xCD; 32]);
         control.seal(&message).expect("seal of well-formed AppControl")
     }
 

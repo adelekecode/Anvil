@@ -1,18 +1,37 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anvil_core::transport::{quic as protocol_quic, Endpoint as AnvilEndpoint, PathKind};
 use anvil_core::{EngineHandle, PathId, PlatformError, PlatformEvent, Result};
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
+use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use tokio::sync::mpsc;
 
-const LAN_PORT: u16 = 47_820;
+/// The port to ask for first. Another app may have it, in which case the next
+/// free one is used. Either way the port we got is the one advertised.
+const USUAL_LAN_PORT: u16 = 47_820;
 const MAX_CONTROL_RECORD: usize = 64 * 1024;
+
+/// How often an otherwise silent connection says it is still there.
+///
+/// QUIC closes a connection nobody has used for 30 seconds, and people pause
+/// for longer than that. Well inside the timeout, so a few lost packets do not
+/// end a healthy link.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// A connection this device opened, and the queue of control records for it.
+struct Link {
+    remote: SocketAddr,
+    connection: Connection,
+    records: mpsc::UnboundedSender<Vec<u8>>,
+}
 
 /// Shared QUIC data plane used by both mobile hosts.
 ///
@@ -20,9 +39,10 @@ const MAX_CONTROL_RECORD: usize = 64 * 1024;
 /// QUIC lives here so reliable streams, datagrams, congestion behaviour and
 /// failure semantics are identical on Android and iOS.
 pub(crate) struct QuicTransport {
+    preferred_port: u16,
     runtime: Arc<tokio::runtime::Runtime>,
     endpoint: Mutex<Option<Endpoint>>,
-    outgoing: Arc<Mutex<HashMap<PathId, (SocketAddr, Connection)>>>,
+    outgoing: Arc<Mutex<HashMap<PathId, Link>>>,
     /// Inbound QUIC uses an ephemeral source port, so it cannot be matched
     /// against the advertised listener's full socket address. LAN peers are
     /// matched by IP; the authenticated control handshake still decides which
@@ -42,6 +62,10 @@ impl core::fmt::Debug for QuicTransport {
 
 impl QuicTransport {
     pub(crate) fn new() -> Result<Self> {
+        Self::preferring_port(USUAL_LAN_PORT)
+    }
+
+    fn preferring_port(port: u16) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -49,6 +73,7 @@ impl QuicTransport {
             .build()
             .map_err(adapter)?;
         Ok(Self {
+            preferred_port: port,
             runtime: Arc::new(runtime),
             endpoint: Mutex::new(None),
             outgoing: Arc::new(Mutex::new(HashMap::new())),
@@ -63,12 +88,12 @@ impl QuicTransport {
         }
     }
 
-    pub(crate) fn listen(&self, kind: PathKind) -> Result<AnvilEndpoint> {
+    /// Start accepting connections, returning the port others must dial.
+    pub(crate) fn listen(&self, kind: PathKind) -> Result<u16> {
         if kind != PathKind::Lan {
             return Err(PlatformError::Unsupported("QUIC listener for Wi-Fi Aware").into());
         }
-        self.ensure_endpoint()?;
-        Ok(AnvilEndpoint::new(kind, format!("0.0.0.0:{LAN_PORT}")))
+        Ok(self.ensure_endpoint()?.local_addr().map_err(adapter)?.port())
     }
 
     pub(crate) fn connect(&self, path: PathId, endpoint: &AnvilEndpoint) -> Result<()> {
@@ -95,9 +120,16 @@ impl QuicTransport {
         spawn_reported_on(&self.runtime, "connect", async move {
             match connecting.await {
                 Ok(connection) => {
+                    let (records, queue) = mpsc::unbounded_channel();
                     if let Ok(mut connections) = outgoing.lock() {
-                        connections.insert(path, (remote, connection.clone()));
+                        connections
+                            .insert(path, Link { remote, connection: connection.clone(), records });
                     }
+                    spawn_reported("send-reliable", send_records(connection.clone(), queue));
+                    spawn_reported(
+                        "watch",
+                        report_loss(handle.clone(), outgoing.clone(), path, connection.clone()),
+                    );
                     emit(
                         &handle,
                         PlatformEvent::PathEstablished {
@@ -127,10 +159,8 @@ impl QuicTransport {
     }
 
     pub(crate) fn close(&self, path: PathId) -> Result<()> {
-        if let Some((_, connection)) =
-            self.outgoing.lock().ok().and_then(|mut all| all.remove(&path))
-        {
-            connection.close(0u32.into(), b"path closed");
+        if let Some(link) = self.outgoing.lock().ok().and_then(|mut all| all.remove(&path)) {
+            link.connection.close(0u32.into(), b"path closed");
         }
         Ok(())
     }
@@ -140,35 +170,23 @@ impl QuicTransport {
     }
 
     pub(crate) fn send_datagram(&self, path: PathId, data: &[u8]) -> Result<()> {
-        let connection = self.connection(path)?;
-        connection
-            .send_datagram(Bytes::copy_from_slice(data))
+        self.with_link(path, |link| link.connection.send_datagram(Bytes::copy_from_slice(data)))?
             .map_err(|error| PlatformError::Adapter(format!("QUIC datagram: {error}")).into())
     }
 
+    /// Queue a control record. Records on one path arrive in the order sent.
     pub(crate) fn send_reliable(&self, path: PathId, data: &[u8]) -> Result<()> {
         if data.len() > MAX_CONTROL_RECORD {
             return Err(PlatformError::Adapter("control record exceeds 64 KiB".into()).into());
         }
-        let connection = self.connection(path)?;
-        let bytes = data.to_vec();
-        spawn_reported_on(&self.runtime, "send-reliable", async move {
-            if let Ok(mut stream) = connection.open_uni().await {
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.finish();
-            }
-        });
-        Ok(())
+        self.with_link(path, |link| link.records.send(data.to_vec()))?
+            .map_err(|_| PlatformError::Adapter(format!("QUIC path {} has closed", path.0)).into())
     }
 
-    fn connection(&self, path: PathId) -> Result<Connection> {
-        self.outgoing
-            .lock()
-            .ok()
-            .and_then(|all| all.get(&path).map(|(_, connection)| connection.clone()))
-            .ok_or_else(|| {
-                PlatformError::Adapter(format!("QUIC path {} is not connected", path.0)).into()
-            })
+    fn with_link<T>(&self, path: PathId, use_link: impl FnOnce(&Link) -> T) -> Result<T> {
+        self.outgoing.lock().ok().and_then(|all| all.get(&path).map(use_link)).ok_or_else(|| {
+            PlatformError::Adapter(format!("QUIC path {} is not connected", path.0)).into()
+        })
     }
 
     fn ensure_endpoint(&self) -> Result<Endpoint> {
@@ -181,8 +199,8 @@ impl QuicTransport {
         // threads. With the lock only guarding the read and the final
         // store (as this used to), both threads see `None`, both generate a
         // self-signed certificate, both try to install a process-wide rustls
-        // crypto provider, and both try to bind 0.0.0.0:47820 — the second
-        // bind fails. Holding the lock the whole way through instead makes
+        // crypto provider, and each binds a port — so one of them ends up on
+        // a port nobody was told about. Holding the lock the whole way through instead makes
         // the second caller simply block until the first finishes and reuse
         // its endpoint.
         let mut slot = self
@@ -205,7 +223,11 @@ impl QuicTransport {
             .map_err(adapter)?;
         server_crypto.alpn_protocols = vec![protocol_quic::ALPN.to_vec()];
         let server_crypto = QuicServerConfig::try_from(server_crypto).map_err(adapter)?;
-        let server = ServerConfig::with_crypto(Arc::new(server_crypto));
+        let mut timing = TransportConfig::default();
+        timing.keep_alive_interval(Some(KEEP_ALIVE));
+        let timing = Arc::new(timing);
+        let mut server = ServerConfig::with_crypto(Arc::new(server_crypto));
+        server.transport_config(timing.clone());
 
         let mut client_crypto = rustls::ClientConfig::builder()
             .dangerous()
@@ -215,10 +237,13 @@ impl QuicTransport {
         let client_crypto = QuicClientConfig::try_from(client_crypto).map_err(adapter)?;
 
         let _guard = self.runtime.enter();
-        let mut endpoint =
-            Endpoint::server(server, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), LAN_PORT))
-                .map_err(adapter)?;
-        endpoint.set_default_client_config(ClientConfig::new(Arc::new(client_crypto)));
+        let mut endpoint = first_free_port(self.preferred_port, |port| {
+            Endpoint::server(server.clone(), SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+        })
+        .map_err(adapter)?;
+        let mut client = ClientConfig::new(Arc::new(client_crypto));
+        client.transport_config(timing);
+        endpoint.set_default_client_config(client);
 
         let accept_endpoint = endpoint.clone();
         let outgoing = self.outgoing.clone();
@@ -231,7 +256,7 @@ impl QuicTransport {
                 let path = outgoing.lock().ok().and_then(|connections| {
                     connections
                         .iter()
-                        .find(|(_, (address, _))| address.ip() == remote.ip())
+                        .find(|(_, link)| link.remote.ip() == remote.ip())
                         .map(|(path, _)| *path)
                 });
                 if let Some(path) = path {
@@ -247,6 +272,26 @@ impl QuicTransport {
         // here would deadlock the very race this function exists to avoid.
         *slot = Some(endpoint.clone());
         Ok(endpoint)
+    }
+}
+
+/// Try `port`, then the one after it, and so on until one is free.
+///
+/// Only a port that is taken is worth stepping past. Any other failure would
+/// be the same on all of them.
+fn first_free_port<T>(
+    port: u16,
+    mut bind: impl FnMut(u16) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut port = port;
+    loop {
+        match bind(port) {
+            Err(error) if error.kind() == ErrorKind::AddrInUse && port < u16::MAX => {
+                tracing::info!(port, "port taken, trying the next");
+                port += 1;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -267,6 +312,37 @@ fn spawn_readers(handle: Arc<Mutex<Option<EngineHandle>>>, path: PathId, connect
             }
         }
     });
+}
+
+/// Send one path's control records, one at a time.
+///
+/// Each record is its own stream and streams are accepted in the order they
+/// were opened, so a single sender is what keeps records in order. A task per
+/// record let them overtake each other, and the receiver treats a record out of
+/// order as an attack and drops the session.
+async fn send_records(connection: Connection, mut queue: mpsc::UnboundedReceiver<Vec<u8>>) {
+    while let Some(record) = queue.recv().await {
+        let Ok(mut stream) = connection.open_uni().await else { return };
+        if stream.write_all(&record).await.is_err() {
+            return;
+        }
+        let _ = stream.finish();
+    }
+}
+
+/// Tell the engine when a path dies, so nothing is sent into it believing it
+/// arrived. Silent if this side closed it: the engine already knows.
+async fn report_loss(
+    handle: Arc<Mutex<Option<EngineHandle>>>,
+    outgoing: Arc<Mutex<HashMap<PathId, Link>>>,
+    path: PathId,
+    connection: Connection,
+) {
+    let reason = connection.closed().await;
+    let was_open = outgoing.lock().map(|mut all| all.remove(&path).is_some()).unwrap_or(false);
+    if was_open {
+        emit(&handle, PlatformEvent::PathLost { path, reason: reason.to_string() });
+    }
 }
 
 /// Spawn a task whose panic is reported instead of being silently dropped
@@ -362,5 +438,299 @@ impl ServerCertVerifier for SkipServerVerification {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Whole engines talking over real QUIC on this machine's loopback.
+#[cfg(all(test, feature = "crypto"))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use anvil_core::chat::{Conversation, DeliveryState};
+    use anvil_core::crypto::PublicIdentity;
+    use anvil_core::discovery::{Advertisement, PeerAdvertisement};
+    use anvil_core::platform::{
+        AudioAdapter, Capabilities, DiscoveryAdapter, KeyStoreAdapter, TransportAdapter,
+    };
+    use anvil_core::{
+        AnvilConfig, AudioConfig, Command, Engine, Event, PeerId, PlatformAdapter, RecordingSink,
+        SystemClock,
+    };
+
+    use super::*;
+
+    /// A phone whose only real part is its network.
+    #[derive(Debug)]
+    struct Phone(Arc<QuicTransport>);
+
+    impl DiscoveryAdapter for Phone {
+        fn start_lan_discovery(&self) -> Result<()> {
+            Ok(())
+        }
+        fn stop_lan_discovery(&self) -> Result<()> {
+            Ok(())
+        }
+        fn start_aware_discovery(&self) -> Result<()> {
+            Ok(())
+        }
+        fn stop_aware_discovery(&self) -> Result<()> {
+            Ok(())
+        }
+        fn advertise(&self, _payload: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn stop_advertising(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TransportAdapter for Phone {
+        fn connect(&self, path: PathId, endpoint: &AnvilEndpoint) -> Result<()> {
+            self.0.connect(path, endpoint)
+        }
+        fn close(&self, path: PathId) -> Result<()> {
+            self.0.close(path)
+        }
+        fn send_datagram(&self, path: PathId, data: &[u8]) -> Result<()> {
+            self.0.send_datagram(path, data)
+        }
+        fn send_reliable(&self, path: PathId, data: &[u8]) -> Result<()> {
+            self.0.send_reliable(path, data)
+        }
+        fn listen(&self, kind: PathKind) -> Result<AnvilEndpoint> {
+            let port = self.0.listen(kind)?;
+            Ok(AnvilEndpoint::new(kind, format!("127.0.0.1:{port}")))
+        }
+    }
+
+    impl AudioAdapter for Phone {
+        fn start_capture(&self, _config: &AudioConfig) -> Result<()> {
+            Ok(())
+        }
+        fn stop_capture(&self) -> Result<()> {
+            Ok(())
+        }
+        fn start_playback(&self, _config: &AudioConfig) -> Result<()> {
+            Ok(())
+        }
+        fn stop_playback(&self) -> Result<()> {
+            Ok(())
+        }
+        fn play(&self, _frame: &anvil_core::audio::PcmFrame) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl KeyStoreAdapter for Phone {
+        fn load_identity(&self) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn store_identity(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn clear_identity(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PlatformAdapter for Phone {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                lan: true,
+                wifi_aware: false,
+                microphone: true,
+                nearby_devices: true,
+                secure_key_storage: true,
+            }
+        }
+        fn request_permission(&self, _capability: &'static str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Node {
+        port: u16,
+        quic: Arc<QuicTransport>,
+        sink: Arc<RecordingSink>,
+        handle: EngineHandle,
+        identity: PublicIdentity,
+    }
+
+    impl Node {
+        fn start(name: &str) -> Self {
+            // Any free port, so tests can run side by side.
+            Self::start_preferring(name, 0)
+        }
+
+        fn start_preferring(name: &str, port: u16) -> Self {
+            let quic = Arc::new(QuicTransport::preferring_port(port).expect("transport"));
+            let port = quic.listen(PathKind::Lan).expect("listening");
+            let sink = Arc::new(RecordingSink::new());
+            let (mut engine, handle) = Engine::new(
+                AnvilConfig::default(),
+                Arc::new(Phone(quic.clone())),
+                sink.clone(),
+                Arc::new(SystemClock::new()),
+                PeerId::UNSPECIFIED,
+            );
+            quic.set_handle(handle.clone());
+            engine.handle_command(Command::CreateProfile { display_name: name.into() });
+            let identity = PublicIdentity::new(engine.profile().expect("profile").public_key);
+            std::thread::spawn(move || engine.run());
+            Self { port, quic, sink, handle, identity }
+        }
+
+        fn discover(&self, other: &Self) {
+            let address = format!("127.0.0.1:{}", other.port);
+            self.handle.platform(PlatformEvent::PeerAdvertised {
+                advertisement: PeerAdvertisement {
+                    kind: PathKind::Lan,
+                    handle: address.clone(),
+                    endpoint: AnvilEndpoint::new(PathKind::Lan, address),
+                    advertisement: Advertisement::new(other.identity.fingerprint(), None, "peer"),
+                },
+            });
+        }
+
+        fn say(&self, to: &Self, body: &str) {
+            self.handle.send(Command::SendMessage {
+                conversation: Conversation::Direct(to.identity.peer_id()),
+                body: body.into(),
+            });
+        }
+
+        fn wait_for(&self, what: &str, wanted: impl Fn(&[Event]) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !wanted(&self.sink.events()) {
+                assert!(Instant::now() < deadline, "no {what}; saw {:#?}", self.sink.events());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn received(&self) -> Vec<String> {
+            let own = self.identity.peer_id();
+            self.sink
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::MessageReceived { message } if message.from != own => {
+                        Some(message.body.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Node {
+        fn drop(&mut self) {
+            self.handle.send(Command::Shutdown);
+        }
+    }
+
+    fn connected_pair() -> (Node, Node) {
+        introduce(Node::start("Alice"), Node::start("Bob"))
+    }
+
+    fn introduce(alice: Node, bob: Node) -> (Node, Node) {
+        alice.discover(&bob);
+        bob.discover(&alice);
+        for node in [&alice, &bob] {
+            node.wait_for("authenticated peer", |events| {
+                events.iter().any(
+                    |event| matches!(event, Event::PeerDiscovered { peer } if peer.peer_id.is_some()),
+                )
+            });
+        }
+        (alice, bob)
+    }
+
+    #[test]
+    fn ports_are_tried_one_after_another() {
+        let mut tried = Vec::new();
+        let port = first_free_port(47_820, |port| {
+            tried.push(port);
+            if port < 47_823 {
+                Err(ErrorKind::AddrInUse.into())
+            } else {
+                Ok(port)
+            }
+        });
+        assert_eq!(port.unwrap(), 47_823);
+        assert_eq!(tried, [47_820, 47_821, 47_822, 47_823]);
+
+        // Nothing left to try, and nothing that trying again would help.
+        let full = first_free_port(u16::MAX - 1, |_| Err::<(), _>(ErrorKind::AddrInUse.into()));
+        assert_eq!(full.unwrap_err().kind(), ErrorKind::AddrInUse);
+        let mut attempts = 0;
+        let refused = first_free_port(47_820, |_| {
+            attempts += 1;
+            Err::<(), _>(ErrorKind::PermissionDenied.into())
+        });
+        assert!(refused.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    /// Another app may be using our usual port. That is not the user's problem.
+    #[test]
+    fn a_taken_port_does_not_stop_people_connecting() {
+        let (_other_app, taken) = (41_000..)
+            .find_map(|port| Some((std::net::UdpSocket::bind(("0.0.0.0", port)).ok()?, port)))
+            .expect("a port for another app");
+
+        let alice = Node::start_preferring("Alice", taken);
+        let bob = Node::start_preferring("Bob", taken);
+        assert!(alice.port > taken, "stepped past the other app");
+        assert!(bob.port > alice.port, "and past Alice, on the same machine");
+        assert_eq!(alice.quic.listen(PathKind::Lan).unwrap(), alice.port, "port is stable");
+
+        let (alice, bob) = introduce(alice, bob);
+        alice.say(&bob, "found you");
+        bob.wait_for("message", |_| bob.received() == ["found you".to_owned()]);
+        bob.say(&alice, "and you");
+        alice.wait_for("reply", |_| alice.received() == ["and you".to_owned()]);
+    }
+
+    /// People do not talk constantly. A link that dies in a quiet half minute
+    /// strands everyone who merely paused.
+    #[test]
+    fn a_quiet_link_still_delivers() {
+        let (alice, bob) = connected_pair();
+        std::thread::sleep(Duration::from_secs(32));
+        alice.say(&bob, "still there?");
+        bob.wait_for("message after the silence", |_| {
+            bob.received() == ["still there?".to_owned()]
+        });
+    }
+
+    /// Records carry a sequence number and one out of order closes the link, so
+    /// the transport must not let two sent back to back overtake each other.
+    #[test]
+    fn records_sent_back_to_back_arrive_in_order() {
+        let (alice, bob) = connected_pair();
+        let sent: Vec<String> = (0..200).map(|n| format!("message {n}")).collect();
+        for body in &sent {
+            alice.say(&bob, body);
+        }
+        bob.wait_for("burst in order", |_| bob.received() == sent);
+    }
+
+    /// When the other phone goes, saying "sent" would be a lie.
+    #[test]
+    fn a_message_to_a_dead_link_is_reported_undeliverable() {
+        let (alice, bob) = connected_pair();
+        if let Some(endpoint) = bob.quic.endpoint.lock().unwrap().as_ref() {
+            endpoint.close(0u32.into(), b"gone");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        alice.say(&bob, "hello?");
+        alice.wait_for("undeliverable report", |events| {
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::MessageDelivery { delivery: DeliveryState::Undeliverable, .. }
+                )
+            })
+        });
     }
 }

@@ -73,6 +73,9 @@ impl DiscoveryAdapter for AndroidPlatform {
     fn stop_aware_discovery(&self) -> Result<()> {
         self.call_void("stopAwareDiscovery", "()V", &[])
     }
+    fn set_lan_port(&self, port: u16) -> Result<()> {
+        self.call_void("setLanPort", "(I)V", &[JValue::Int(port.into())])
+    }
     fn advertise(&self, payload: &[u8]) -> Result<()> {
         let (mut env, array) = self.bytes(payload)?;
         let object = JObject::from(array);

@@ -81,6 +81,19 @@ Three properties, none optional:
 must not decrypt yesterday's recorded call. X25519 ephemerals give forward
 secrecy for the session; the identity key only authenticates.
 
+**One key per direction.** The handshake yields two control keys, each labelled
+with the X25519 ephemeral public key of the side that sends under it:
+
+```
+ key(sender) = HKDF-SHA-256(salt = sorted nonces, ikm = X25519 shared secret,
+                            info = "anvil-control-v1" ‖ sender's ephemeral key)
+```
+
+Control records use their sequence number as the nonce, and both ends count from
+zero. Under one shared key the two ends' first records would repeat a nonce (§6),
+and either end would accept its own records reflected back as if the peer had sent
+them. Separate keys rule out both.
+
 **Transcript binding.** The signature covers both sides' nonces and the
 negotiated version, so a captured handshake cannot be replayed against a
 different session and a version downgrade cannot be forced by rewriting a byte.
@@ -132,6 +145,28 @@ the room, open a frame from a member, advance on membership change — never to
 sender-key internals. Swapping in MLS should touch this module and nothing else.
 That abstraction is the entire reason deferring MLS is a reasonable decision
 rather than a debt that compounds.
+
+### 5.4 Direct calls
+
+A one-to-one call is not a room, so it does not borrow a room's keys. Each side
+generates a sender key for that call alone and delivers it inside the record that
+places or answers it:
+
+```
+ Alice ── CallRequest(key_A) ──► Bob
+ Alice ◄── CallAccept(key_B) ─── Bob
+```
+
+The key travels *in* the record rather than after it because reliable records use
+independent QUIC streams and may be reordered. Neither side sends voice until the
+call is answered, and both drop the keys when it ends. Call media uses epoch 0
+throughout, and carries `alice.route_id XOR bob.route_id` where room media carries
+the room's route id.
+
+A call answered while in a room puts the room on hold: the microphone goes only to
+the call and room audio is not played, although a relay keeps forwarding for
+everyone else. `CallAccept`, `CallDecline` and `CallEnd` are ignored unless they
+come from the other party to the call.
 
 ## 6. Nonces
 

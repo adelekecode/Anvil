@@ -153,6 +153,7 @@ final class AnvilPlatform {
         case "stopLanDiscovery": stopLanDiscovery()
         case "startAwareDiscovery": startAwareDiscovery()
         case "stopAwareDiscovery": stopAwareDiscovery()
+        case "setLanPort": lan.setPort(Int(argument))
         case "advertise": advertise(payload: data)
         case "stopAdvertising": stopAdvertising()
         case "connectLan": connect(pathId: argument, kind: "lan", address: text ?? "")

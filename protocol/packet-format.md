@@ -129,6 +129,8 @@ The message set is fixed; the binary encoding is not.
 | `Membership` | epoch, added[], removed[] |
 | `KeyExchange` | epoch, sealed key (per-recipient) |
 | `KeyRotate` | epoch |
+| `CallRequest` / `CallAccept` | sender's media key for this call ([encryption.md](encryption.md) §5.4) |
+| `CallDecline` / `CallEnd` | — |
 | `RelayAnnounce` | score, term |
 | `RelayElection` | term, candidate |
 | `RelaySwitch` | term, relay |

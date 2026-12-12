@@ -13,6 +13,7 @@ const MAGIC: &[u8; 4] = b"ANV1";
 const HELLO: u8 = 1;
 const IDENTITY: u8 = 2;
 const TRANSCRIPT_DOMAIN: &[u8] = b"anvil-session-v1";
+const CONTROL_KEY_DOMAIN: &[u8] = b"anvil-control-v1";
 
 /// Authenticated result of one path handshake.
 #[derive(Debug)]
@@ -23,8 +24,13 @@ pub struct EstablishedSession {
     pub public_key: [u8; 32],
     /// Authenticated self-chosen name.
     pub display_name: String,
-    /// Forward-secret path session key derived with X25519 + HKDF-SHA-256.
-    pub session_key: [u8; 32],
+    /// Forward-secret key for control records this device sends on the path.
+    pub send_key: [u8; 32],
+    /// Forward-secret key for control records the peer sends on the path.
+    ///
+    /// Never equal to `send_key`: both ends number their records from zero, so
+    /// sharing one key would repeat its nonces.
+    pub receive_key: [u8; 32],
 }
 
 /// State for one provisional QUIC path.
@@ -118,7 +124,7 @@ impl SessionHandshake {
         Ok(out)
     }
 
-    /// Verify the peer response and derive the forward-secret session key.
+    /// Verify the peer response and derive the forward-secret session keys.
     pub fn receive_identity(&mut self, record: &[u8]) -> Result<EstablishedSession> {
         const FIXED: usize = 4 + 1 + 32 + 32 + 32 + 32 + 1 + 64;
         if record.len() < FIXED || &record[..4] != MAGIC || record[4] != IDENTITY {
@@ -165,13 +171,28 @@ impl SessionHandshake {
         };
         salt[..32].copy_from_slice(first);
         salt[32..].copy_from_slice(second);
-        let mut session_key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
-            .expand(TRANSCRIPT_DOMAIN, &mut session_key)
-            .map_err(|_| CryptoError::HandshakeFailed("session key derivation failed"))?;
+        // Each direction's key is labelled with its sender's ephemeral key, so
+        // the two ends agree on which is which without a notion of who went
+        // first — both dialled, and neither is the client.
+        let secret = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+        let key_sent_by = |sender: &[u8; 32]| -> Result<[u8; 32]> {
+            let mut key = [0u8; 32];
+            secret
+                .expand_multi_info(&[CONTROL_KEY_DOMAIN, sender], &mut key)
+                .map_err(|_| CryptoError::HandshakeFailed("session key derivation failed"))?;
+            Ok(key)
+        };
+        let send_key = key_sent_by(X25519PublicKey::from(&self.ephemeral).as_bytes())?;
+        let receive_key = key_sent_by(&ephemeral_key)?;
         self.established = true;
 
-        Ok(EstablishedSession { peer_id: public.peer_id(), public_key, display_name, session_key })
+        Ok(EstablishedSession {
+            peer_id: public.peer_id(),
+            public_key,
+            display_name,
+            send_key,
+            receive_key,
+        })
     }
 
     /// Identify a record before parsing its type-specific fields.
@@ -207,22 +228,68 @@ fn transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{AppControl, SecureControl};
 
-    #[test]
-    fn two_installations_authenticate_and_derive_the_same_key() {
-        let alice = DeviceIdentity::generate();
-        let bob = DeviceIdentity::generate();
+    /// Run a complete handshake and return what Alice and Bob each end up with.
+    fn handshake(
+        alice: &DeviceIdentity,
+        bob: &DeviceIdentity,
+    ) -> (EstablishedSession, EstablishedSession) {
         let mut a = SessionHandshake::new(bob.public().fingerprint());
         let mut b = SessionHandshake::new(alice.public().fingerprint());
 
-        let a_identity = b.receive_hello(&a.hello(&alice), &bob, "Bob").unwrap();
-        let b_identity = a.receive_hello(&b.hello(&bob), &alice, "Alice").unwrap();
+        let a_identity = b.receive_hello(&a.hello(alice), bob, "Bob").unwrap();
+        let b_identity = a.receive_hello(&b.hello(bob), alice, "Alice").unwrap();
         let at_b = b.receive_identity(&b_identity).unwrap();
         let at_a = a.receive_identity(&a_identity).unwrap();
+        (at_a, at_b)
+    }
 
+    /// The two ends of the encrypted control channel a handshake produces.
+    fn control_channel() -> (SecureControl, SecureControl) {
+        let (at_a, at_b) = handshake(&DeviceIdentity::generate(), &DeviceIdentity::generate());
+        (
+            SecureControl::new(at_a.send_key, at_a.receive_key),
+            SecureControl::new(at_b.send_key, at_b.receive_key),
+        )
+    }
+
+    #[test]
+    fn two_installations_authenticate_and_can_talk_both_ways() {
+        let alice = DeviceIdentity::generate();
+        let bob = DeviceIdentity::generate();
+        let (at_a, at_b) = handshake(&alice, &bob);
         assert_eq!(at_a.peer_id, bob.peer_id());
         assert_eq!(at_b.peer_id, alice.peer_id());
-        assert_eq!(at_a.session_key, at_b.session_key);
+
+        let (mut a, mut b) = control_channel();
+        for _ in 0..3 {
+            let record = a.seal(&AppControl::CallEnd).unwrap();
+            assert_eq!(b.open(&record).unwrap(), AppControl::CallEnd);
+            let record = b.seal(&AppControl::CallDecline).unwrap();
+            assert_eq!(a.open(&record).unwrap(), AppControl::CallDecline);
+        }
+    }
+
+    #[test]
+    fn the_two_directions_never_share_a_keystream() {
+        // Both ends count records from zero, so under one shared key their
+        // first records would use the same key *and* nonce: XORing them cancels
+        // the encryption. Identical messages make that visible directly.
+        let (mut a, mut b) = control_channel();
+        let message = AppControl::RoomJoin { code: "ABCD-EFGH".into() };
+        for _ in 0..3 {
+            assert_ne!(a.seal(&message).unwrap(), b.seal(&message).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_record_reflected_back_at_its_sender_is_rejected() {
+        // Someone on the path returns Alice's own record to her. She must not
+        // take it for something Bob said.
+        let (mut a, _b) = control_channel();
+        let record = a.seal(&AppControl::CallEnd).unwrap();
+        assert!(a.open(&record).is_err());
     }
 
     #[test]

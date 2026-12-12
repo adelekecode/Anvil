@@ -75,6 +75,7 @@ class LanAdapter(
     private val visibleHandles = mutableSetOf<String>()
     private val serviceName = "Anvil-${UUID.randomUUID().toString().take(8)}"
     @Volatile private var advertisedPayload: ByteArray? = null
+    @Volatile private var port: Int? = null
 
     /**
      * Whether a Wi-Fi network is attached.
@@ -150,7 +151,21 @@ class LanAdapter(
         releaseMulticastLock()
     }
 
+    /** Which port the QUIC listener got, which is not always the same one. */
+    fun setPort(port: Int) {
+        if (this.port == port) return
+        // Whatever is published now names the wrong port.
+        stopAdvertising()
+        this.port = port
+    }
+
     fun advertise(payload: ByteArray) {
+        val port = port ?: run {
+            // Announcing a port nobody is listening on would only waste the
+            // other person's time.
+            Log.w(TAG, "Nothing to advertise before the listener has a port")
+            return
+        }
         if (payload.size > MAX_TXT_VALUE_BYTES) {
             Log.w(TAG, "Anvil advertisement is ${payload.size} bytes; NSD limit is $MAX_TXT_VALUE_BYTES")
             return
@@ -162,7 +177,7 @@ class LanAdapter(
         val info = NsdServiceInfo().apply {
             serviceName = this@LanAdapter.serviceName
             serviceType = SERVICE_TYPE
-            port = DEFAULT_PORT
+            this.port = port
             setAttribute(TXT_KEY, Base64.encodeToString(payload, Base64.NO_WRAP))
         }
         val listener = object : NsdManager.RegistrationListener {
@@ -212,7 +227,7 @@ class LanAdapter(
 
     fun sendReliable(pathId: Long, data: ByteArray): Boolean = false
 
-    fun listen(): String = "0.0.0.0:$DEFAULT_PORT"
+    fun listen(): String = "0.0.0.0:${port ?: 0}"
 
     @Suppress("DEPRECATION")
     private fun resolve(service: NsdServiceInfo) {
@@ -259,7 +274,6 @@ class LanAdapter(
         const val TAG = "AnvilLan"
         const val SERVICE_TYPE = "_anvil._udp."
         const val TXT_KEY = "anvil"
-        const val DEFAULT_PORT = 47_820
         const val MAX_TXT_VALUE_BYTES = 255
     }
 }

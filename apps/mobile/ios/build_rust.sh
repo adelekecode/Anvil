@@ -3,7 +3,8 @@
 set -eu
 
 REPOSITORY_ROOT="${SRCROOT}/../../.."
-TARGET="aarch64-apple-ios"
+# Set in Flutter/*.xcconfig: the phone or the simulator target.
+TARGET="${ANVIL_RUST_TARGET}"
 
 # Xcode exports compiler variables and an iPhoneOS SDKROOT. Cargo build-script
 # executables are macOS host binaries; do not let target compiler settings leak
@@ -17,10 +18,12 @@ unset CC CXX LD AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS \
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 export MACOSX_DEPLOYMENT_TARGET="11.0"
 # audiopus-sys runs Autoconf from a copied `opus` directory. The wrapper keeps
-# that one build on iPhoneOS while allowing Cargo's host build scripts to use
+# that one build on the iOS SDK while allowing Cargo's host build scripts to use
 # the macOS compiler and SDK.
 export CC="${SRCROOT}/opus_cc_wrapper.sh"
-export host_alias="${TARGET}"
+# Only tells Autoconf that it is cross-compiling. Its config.sub does not know
+# the simulator triple, so both targets use the phone's.
+export host_alias="aarch64-apple-ios"
 
 CARGO_PATH="$(command -v cargo || true)"
 if [ -z "${CARGO_PATH}" ]; then

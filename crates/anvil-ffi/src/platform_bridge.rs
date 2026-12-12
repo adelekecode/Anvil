@@ -129,7 +129,9 @@ impl TransportAdapter for PlatformBridge {
         #[cfg(feature = "quic")]
         if kind == PathKind::Lan {
             if let Some(quic) = &self.quic {
-                return quic.listen(kind);
+                let port = quic.listen(kind)?;
+                self.host()?.set_lan_port(port)?;
+                return Ok(Endpoint::new(kind, format!("0.0.0.0:{port}")));
             }
         }
         self.host()?.listen(kind)

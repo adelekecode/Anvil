@@ -155,6 +155,13 @@ impl PeerTable {
         }
     }
 
+    /// Count a live connection to a confirmed peer as a sighting.
+    pub fn still_here(&mut self, peer_id: PeerId, now: Monotonic) {
+        for peer in self.peers.values_mut().filter(|peer| peer.peer_id == Some(peer_id)) {
+            peer.last_seen = now;
+        }
+    }
+
     /// Promote a peer to confirmed after a successful handshake.
     ///
     /// Returns false if we have never seen an advertisement from this

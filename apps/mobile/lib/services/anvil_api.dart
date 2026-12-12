@@ -38,7 +38,11 @@ class AnvilApi {
   final AnvilBindings _bindings;
   Pointer<AnvilSession> _session;
 
-  final _events = StreamController<AnvilEvent>.broadcast();
+  /// Deliberately not a broadcast stream, which discards events nobody is
+  /// listening to yet. The core restores the saved identity and reports it
+  /// while [start] is still running, before any listener can exist; losing that
+  /// one event sends a returning user back to the welcome screen.
+  final _events = StreamController<AnvilEvent>();
   Isolate? _pump;
   ReceivePort? _pumpPort;
   SendPort? _pumpControl;
@@ -47,7 +51,9 @@ class AnvilApi {
 
   static const _platformChannel = MethodChannel('dev.anvil/platform');
 
-  /// Events from the core.
+  /// Events from the core, including any from before the first listener.
+  ///
+  /// Single-subscription: [AnvilController] is the one listener.
   Stream<AnvilEvent> get events => _events.stream;
 
   /// Wire protocol version this build speaks.
@@ -300,7 +306,9 @@ class AnvilApi {
     _bindings.shutdown(_session);
     _session = nullptr;
 
-    await _events.close();
+    // Not awaited: this only completes once a listener has seen the end of the
+    // stream, and a node disposed during startup never had one.
+    unawaited(_events.close());
   }
 }
 

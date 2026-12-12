@@ -13,9 +13,23 @@ const MAGIC: &[u8; 4] = b"CTL1";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppControl {
     /// Ask the authenticated peer to ring.
-    CallRequest,
+    ///
+    /// Carries the caller's media key rather than sending it separately:
+    /// reliable records travel on independent QUIC streams, so a key that
+    /// followed in its own record could arrive out of order.
+    CallRequest {
+        /// Key the caller's voice will be sealed with, for this call only.
+        key: [u8; 32],
+        /// Per-key nonce salt.
+        salt: [u8; 12],
+    },
     /// Answer a pending call.
-    CallAccept,
+    CallAccept {
+        /// Key the callee's voice will be sealed with, for this call only.
+        key: [u8; 32],
+        /// Per-key nonce salt.
+        salt: [u8; 12],
+    },
     /// Decline a pending call.
     CallDecline,
     /// End a ringing or active call.
@@ -56,9 +70,13 @@ pub enum AppControl {
 }
 
 /// Per-path ordered encryption state. Sequence numbers are never reused.
+///
+/// The nonce is the sequence number and both ends count from zero, so each
+/// direction must have its own key.
 #[derive(ZeroizeOnDrop)]
 pub struct SecureControl {
-    key: [u8; 32],
+    send_key: [u8; 32],
+    receive_key: [u8; 32],
     send_sequence: u64,
     receive_sequence: u64,
 }
@@ -73,10 +91,10 @@ impl core::fmt::Debug for SecureControl {
 }
 
 impl SecureControl {
-    /// Install the key derived by the X25519 handshake.
+    /// Install the per-direction keys derived by the X25519 handshake.
     #[must_use]
-    pub const fn new(key: [u8; 32]) -> Self {
-        Self { key, send_sequence: 0, receive_sequence: 0 }
+    pub const fn new(send_key: [u8; 32], receive_key: [u8; 32]) -> Self {
+        Self { send_key, receive_key, send_sequence: 0, receive_sequence: 0 }
     }
 
     /// Encrypt one control record with its sequence bound as associated data.
@@ -90,7 +108,7 @@ impl SecureControl {
         let mut associated = [0u8; 12];
         associated[..4].copy_from_slice(MAGIC);
         associated[4..].copy_from_slice(&sequence.to_be_bytes());
-        let cipher = ChaCha20Poly1305::new((&self.key).into());
+        let cipher = ChaCha20Poly1305::new((&self.send_key).into());
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce(sequence)),
@@ -111,7 +129,7 @@ impl SecureControl {
         if sequence != self.receive_sequence {
             return Err(CryptoError::ReplayRejected.into());
         }
-        let cipher = ChaCha20Poly1305::new((&self.key).into());
+        let cipher = ChaCha20Poly1305::new((&self.receive_key).into());
         let plaintext = cipher
             .decrypt(
                 Nonce::from_slice(&nonce(sequence)),
@@ -140,8 +158,16 @@ fn nonce(sequence: u64) -> [u8; 12] {
 fn encode(message: &AppControl) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match message {
-        AppControl::CallRequest => out.push(1),
-        AppControl::CallAccept => out.push(2),
+        AppControl::CallRequest { key, salt } => {
+            out.push(1);
+            out.extend_from_slice(key);
+            out.extend_from_slice(salt);
+        }
+        AppControl::CallAccept { key, salt } => {
+            out.push(2);
+            out.extend_from_slice(key);
+            out.extend_from_slice(salt);
+        }
         AppControl::CallDecline => out.push(3),
         AppControl::CallEnd => out.push(4),
         AppControl::Chat { id, body } => {
@@ -185,8 +211,14 @@ fn decode(bytes: &[u8]) -> Result<AppControl> {
         return Err(ProtocolError::Malformed("empty application control").into());
     };
     Ok(match kind {
-        1 if bytes.len() == 1 => AppControl::CallRequest,
-        2 if bytes.len() == 1 => AppControl::CallAccept,
+        1 if bytes.len() == 45 => {
+            let (key, salt) = decode_media_key(&bytes[1..]);
+            AppControl::CallRequest { key, salt }
+        }
+        2 if bytes.len() == 45 => {
+            let (key, salt) = decode_media_key(&bytes[1..]);
+            AppControl::CallAccept { key, salt }
+        }
         3 if bytes.len() == 1 => AppControl::CallDecline,
         4 if bytes.len() == 1 => AppControl::CallEnd,
         5 if bytes.len() >= 15 => {
@@ -224,14 +256,20 @@ fn decode(bytes: &[u8]) -> Result<AppControl> {
         }
         9 if bytes.len() == 53 => {
             let epoch = u64::from_be_bytes(bytes[1..9].try_into().expect("checked length"));
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes[9..41]);
-            let mut salt = [0u8; 12];
-            salt.copy_from_slice(&bytes[41..53]);
+            let (key, salt) = decode_media_key(&bytes[9..]);
             AppControl::MediaKey { epoch, key, salt }
         }
         _ => return Err(ProtocolError::Malformed("unknown application control").into()),
     })
+}
+
+/// Split `key ‖ salt`. The caller has already checked that 44 bytes are there.
+fn decode_media_key(bytes: &[u8]) -> ([u8; 32], [u8; 12]) {
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes[..32]);
+    let mut salt = [0u8; 12];
+    salt.copy_from_slice(&bytes[32..44]);
+    (key, salt)
 }
 
 #[cfg(test)]
@@ -240,11 +278,11 @@ mod tests {
 
     #[test]
     fn control_is_encrypted_and_ordered() {
-        let mut sender = SecureControl::new([7; 32]);
-        let mut receiver = SecureControl::new([7; 32]);
-        let record = sender.seal(&AppControl::CallRequest).unwrap();
+        let mut sender = SecureControl::new([7; 32], [1; 32]);
+        let mut receiver = SecureControl::new([1; 32], [7; 32]);
+        let record = sender.seal(&AppControl::CallEnd).unwrap();
         assert!(record.len() > 1);
-        assert_eq!(receiver.open(&record).unwrap(), AppControl::CallRequest);
+        assert_eq!(receiver.open(&record).unwrap(), AppControl::CallEnd);
         assert!(receiver.open(&record).is_err());
     }
 
@@ -252,8 +290,31 @@ mod tests {
     fn chat_round_trips() {
         let id = MessageId([3; 12]);
         let message = AppControl::Chat { id, body: "hello".into() };
-        let mut sender = SecureControl::new([9; 32]);
-        let mut receiver = SecureControl::new([9; 32]);
+        let mut sender = SecureControl::new([9; 32], [1; 32]);
+        let mut receiver = SecureControl::new([1; 32], [9; 32]);
         assert_eq!(receiver.open(&sender.seal(&message).unwrap()).unwrap(), message);
+    }
+    #[test]
+    fn media_keys_round_trip_in_every_record_that_carries_one() {
+        let mut key = [0u8; 32];
+        key.iter_mut().zip(1..).for_each(|(byte, n)| *byte = n);
+        let mut salt = [0u8; 12];
+        salt.iter_mut().zip(100..).for_each(|(byte, n)| *byte = n);
+        for message in [
+            AppControl::CallRequest { key, salt },
+            AppControl::CallAccept { key, salt },
+            AppControl::MediaKey { epoch: 7, key, salt },
+        ] {
+            assert_eq!(decode(&encode(&message).unwrap()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn a_call_record_without_its_key_is_malformed() {
+        for kind in [1, 2] {
+            assert!(decode(&[kind]).is_err());
+            assert!(decode(&[kind; 44]).is_err());
+            assert!(decode(&[kind; 46]).is_err());
+        }
     }
 }

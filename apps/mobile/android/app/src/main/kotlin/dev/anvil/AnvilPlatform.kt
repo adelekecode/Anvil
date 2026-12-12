@@ -109,6 +109,8 @@ class AnvilPlatform(private val context: Context) {
     fun startAwareDiscovery() = aware.startDiscovery()
     fun stopAwareDiscovery() = aware.stopDiscovery()
 
+    fun setLanPort(port: Int) = lan.setPort(port)
+
     fun advertise(payload: ByteArray) {
         lan.advertise(payload)
         aware.advertise(payload)

@@ -186,6 +186,14 @@ pub trait DiscoveryAdapter: Send + Sync + core::fmt::Debug {
     /// Stop Wi-Fi Aware discovery.
     fn stop_aware_discovery(&self) -> Result<()>;
 
+    /// The port this device accepts LAN connections on, to publish with the
+    /// service. Told before [`Self::advertise`] whenever listening starts.
+    ///
+    /// Never assume one: the usual port may belong to another app.
+    fn set_lan_port(&self, _port: u16) -> Result<()> {
+        Ok(())
+    }
+
     /// Advertise this node on every discovery mechanism currently running.
     ///
     /// `payload` is an opaque blob built by the core — it carries the peer's

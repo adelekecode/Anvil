@@ -98,6 +98,9 @@ impl DiscoveryAdapter for ApplePlatform {
     fn stop_aware_discovery(&self) -> Result<()> {
         self.invoke("stopAwareDiscovery", 0, &[], None)
     }
+    fn set_lan_port(&self, port: u16) -> Result<()> {
+        self.invoke("setLanPort", port.into(), &[], None)
+    }
     fn advertise(&self, payload: &[u8]) -> Result<()> {
         self.invoke("advertise", 0, payload, None)
     }
