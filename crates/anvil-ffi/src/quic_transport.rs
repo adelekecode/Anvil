@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use anvil_core::transport::{quic as protocol_quic, Endpoint as AnvilEndpoint, Pa
 use anvil_core::{EngineHandle, PathId, PlatformError, PlatformEvent, Result};
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
+use quinn::{ClientConfig, Connection, Endpoint, Incoming, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio::sync::mpsc;
@@ -31,6 +31,21 @@ struct Link {
     remote: SocketAddr,
     connection: Connection,
     records: mpsc::UnboundedSender<Vec<u8>>,
+    /// Whether the peer's own connection back to us has been matched to this
+    /// one. Each link has exactly one: a peer who dials again has lost theirs.
+    answered: bool,
+}
+
+/// Both halves of every conversation.
+///
+/// Two devices each dial the other and send only on the connection they opened.
+/// Everyone dials from the port they listen on, so a peer's two halves share
+/// one address.
+#[derive(Default)]
+struct Links {
+    open: HashMap<PathId, Link>,
+    /// Peers who dialled before we had a link of our own to match them to.
+    waiting: HashMap<SocketAddr, Connection>,
 }
 
 /// Shared QUIC data plane used by both mobile hosts.
@@ -42,12 +57,7 @@ pub(crate) struct QuicTransport {
     preferred_port: u16,
     runtime: Arc<tokio::runtime::Runtime>,
     endpoint: Mutex<Option<Endpoint>>,
-    outgoing: Arc<Mutex<HashMap<PathId, Link>>>,
-    /// Inbound QUIC uses an ephemeral source port, so it cannot be matched
-    /// against the advertised listener's full socket address. LAN peers are
-    /// matched by IP; the authenticated control handshake still decides which
-    /// identity owns the path.
-    pending_inbound: Arc<Mutex<HashMap<IpAddr, Vec<Connection>>>>,
+    links: Arc<Mutex<Links>>,
     handle: Arc<Mutex<Option<EngineHandle>>>,
 }
 
@@ -55,7 +65,7 @@ impl core::fmt::Debug for QuicTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("QuicTransport")
             .field("listening", &self.endpoint.lock().map(|e| e.is_some()).unwrap_or(false))
-            .field("connections", &self.outgoing.lock().map(|c| c.len()).unwrap_or(0))
+            .field("connections", &self.links.lock().map(|links| links.open.len()).unwrap_or(0))
             .finish()
     }
 }
@@ -76,8 +86,7 @@ impl QuicTransport {
             preferred_port: port,
             runtime: Arc::new(runtime),
             endpoint: Mutex::new(None),
-            outgoing: Arc::new(Mutex::new(HashMap::new())),
-            pending_inbound: Arc::new(Mutex::new(HashMap::new())),
+            links: Arc::default(),
             handle: Arc::new(Mutex::new(None)),
         })
     }
@@ -114,41 +123,46 @@ impl QuicTransport {
         let connecting = quic
             .connect(remote, "anvil.local")
             .map_err(|error| PlatformError::Adapter(format!("QUIC connect: {error}")))?;
-        let outgoing = self.outgoing.clone();
-        let pending = self.pending_inbound.clone();
+        let links = self.links.clone();
         let handle = self.handle.clone();
         spawn_reported_on(&self.runtime, "connect", async move {
             match connecting.await {
                 Ok(connection) => {
                     let (records, queue) = mpsc::unbounded_channel();
-                    if let Ok(mut connections) = outgoing.lock() {
-                        connections
-                            .insert(path, Link { remote, connection: connection.clone(), records });
-                    }
                     spawn_reported("send-reliable", send_records(connection.clone(), queue));
-                    spawn_reported(
-                        "watch",
-                        report_loss(handle.clone(), outgoing.clone(), path, connection.clone()),
-                    );
-                    emit(
-                        &handle,
-                        PlatformEvent::PathEstablished {
+                    let answer = {
+                        let Ok(mut links) = links.lock() else { return };
+                        let answer = links
+                            .waiting
+                            .remove(&remote)
+                            .filter(|waiting| waiting.close_reason().is_none());
+                        links.open.insert(
                             path,
-                            max_datagram_size: connection.max_datagram_size().unwrap_or_else(
-                                || protocol_quic::conservative_datagram_size(PathKind::Lan),
-                            ),
-                        },
-                    );
-                    spawn_readers(handle.clone(), path, connection);
-
-                    let accepted = pending
-                        .lock()
-                        .ok()
-                        .and_then(|mut pending| pending.remove(&remote.ip()))
-                        .unwrap_or_default();
-                    for connection in accepted {
-                        spawn_readers(handle.clone(), path, connection);
+                            Link {
+                                remote,
+                                connection: connection.clone(),
+                                records,
+                                answered: answer.is_some(),
+                            },
+                        );
+                        // Said before anyone else can match a connection to
+                        // this path, so the engine hears of the path before it
+                        // hears anything from it.
+                        emit(
+                            &handle,
+                            PlatformEvent::PathEstablished {
+                                path,
+                                max_datagram_size: connection.max_datagram_size().unwrap_or_else(
+                                    || protocol_quic::conservative_datagram_size(PathKind::Lan),
+                                ),
+                            },
+                        );
+                        answer
+                    };
+                    if let Some(answer) = answer {
+                        spawn_readers(handle.clone(), path, answer);
                     }
+                    spawn_reported("watch", report_loss(handle, links, path, connection));
                 }
                 Err(error) => {
                     emit(&handle, PlatformEvent::PathLost { path, reason: error.to_string() })
@@ -159,14 +173,14 @@ impl QuicTransport {
     }
 
     pub(crate) fn close(&self, path: PathId) -> Result<()> {
-        if let Some(link) = self.outgoing.lock().ok().and_then(|mut all| all.remove(&path)) {
+        if let Some(link) = self.links.lock().ok().and_then(|mut links| links.open.remove(&path)) {
             link.connection.close(0u32.into(), b"path closed");
         }
         Ok(())
     }
 
     pub(crate) fn has_path(&self, path: PathId) -> bool {
-        self.outgoing.lock().map(|all| all.contains_key(&path)).unwrap_or(false)
+        self.links.lock().map(|links| links.open.contains_key(&path)).unwrap_or(false)
     }
 
     pub(crate) fn send_datagram(&self, path: PathId, data: &[u8]) -> Result<()> {
@@ -184,9 +198,9 @@ impl QuicTransport {
     }
 
     fn with_link<T>(&self, path: PathId, use_link: impl FnOnce(&Link) -> T) -> Result<T> {
-        self.outgoing.lock().ok().and_then(|all| all.get(&path).map(use_link)).ok_or_else(|| {
-            PlatformError::Adapter(format!("QUIC path {} is not connected", path.0)).into()
-        })
+        self.links.lock().ok().and_then(|links| links.open.get(&path).map(use_link)).ok_or_else(
+            || PlatformError::Adapter(format!("QUIC path {} is not connected", path.0)).into(),
+        )
     }
 
     fn ensure_endpoint(&self) -> Result<Endpoint> {
@@ -246,24 +260,13 @@ impl QuicTransport {
         endpoint.set_default_client_config(client);
 
         let accept_endpoint = endpoint.clone();
-        let outgoing = self.outgoing.clone();
-        let pending = self.pending_inbound.clone();
+        let links = self.links.clone();
         let handle = self.handle.clone();
         spawn_reported_on(&self.runtime, "accept", async move {
             while let Some(incoming) = accept_endpoint.accept().await {
-                let Ok(connection) = incoming.await else { continue };
-                let remote = connection.remote_address();
-                let path = outgoing.lock().ok().and_then(|connections| {
-                    connections
-                        .iter()
-                        .find(|(_, link)| link.remote.ip() == remote.ip())
-                        .map(|(path, _)| *path)
-                });
-                if let Some(path) = path {
-                    spawn_readers(handle.clone(), path, connection);
-                } else if let Ok(mut pending) = pending.lock() {
-                    pending.entry(remote.ip()).or_default().push(connection);
-                }
+                // One task each: a phone that vanished halfway through saying
+                // hello must not keep everyone else waiting.
+                spawn_reported("answer", answer(incoming, links.clone(), handle.clone()));
             }
         });
 
@@ -330,16 +333,42 @@ async fn send_records(connection: Connection, mut queue: mpsc::UnboundedReceiver
     }
 }
 
+/// Match a peer's connection to the link we opened to them.
+///
+/// With no link left to match, they are new to us or are starting over, perhaps
+/// after a restart we have not noticed. Either way it takes a link from us to
+/// hear them, so the engine is asked for one and they wait until it opens.
+async fn answer(
+    incoming: Incoming,
+    links: Arc<Mutex<Links>>,
+    handle: Arc<Mutex<Option<EngineHandle>>>,
+) {
+    let Ok(connection) = incoming.await else { return };
+    let remote = connection.remote_address();
+    let Ok(mut all) = links.lock() else { return };
+    let unanswered = all.open.iter_mut().find(|(_, link)| link.remote == remote && !link.answered);
+    if let Some((path, link)) = unanswered {
+        link.answered = true;
+        spawn_readers(handle, *path, connection);
+    } else {
+        all.waiting.retain(|_, waiting| waiting.close_reason().is_none());
+        all.waiting.insert(remote, connection);
+        let endpoint = AnvilEndpoint::new(PathKind::Lan, remote.to_string());
+        emit(&handle, PlatformEvent::PeerDialled { endpoint });
+    }
+}
+
 /// Tell the engine when a path dies, so nothing is sent into it believing it
 /// arrived. Silent if this side closed it: the engine already knows.
 async fn report_loss(
     handle: Arc<Mutex<Option<EngineHandle>>>,
-    outgoing: Arc<Mutex<HashMap<PathId, Link>>>,
+    links: Arc<Mutex<Links>>,
     path: PathId,
     connection: Connection,
 ) {
     let reason = connection.closed().await;
-    let was_open = outgoing.lock().map(|mut all| all.remove(&path).is_some()).unwrap_or(false);
+    let was_open =
+        links.lock().map(|mut links| links.open.remove(&path).is_some()).unwrap_or(false);
     if was_open {
         emit(&handle, PlatformEvent::PathLost { path, reason: reason.to_string() });
     }
@@ -449,6 +478,7 @@ mod tests {
     use anvil_core::chat::{Conversation, DeliveryState};
     use anvil_core::crypto::PublicIdentity;
     use anvil_core::discovery::{Advertisement, PeerAdvertisement};
+    use anvil_core::peer::{CallEnded, CallState};
     use anvil_core::platform::{
         AudioAdapter, Capabilities, DiscoveryAdapter, KeyStoreAdapter, TransportAdapter,
     };
@@ -459,9 +489,11 @@ mod tests {
 
     use super::*;
 
-    /// A phone whose only real part is its network.
+    type Keychain = Arc<Mutex<Option<Vec<u8>>>>;
+
+    /// A phone whose only real parts are its network and its saved identity.
     #[derive(Debug)]
-    struct Phone(Arc<QuicTransport>);
+    struct Phone(Arc<QuicTransport>, Keychain);
 
     impl DiscoveryAdapter for Phone {
         fn start_lan_discovery(&self) -> Result<()> {
@@ -523,9 +555,10 @@ mod tests {
 
     impl KeyStoreAdapter for Phone {
         fn load_identity(&self) -> Result<Option<Vec<u8>>> {
-            Ok(None)
+            Ok(self.1.lock().unwrap().clone())
         }
-        fn store_identity(&self, _bytes: &[u8]) -> Result<()> {
+        fn store_identity(&self, bytes: &[u8]) -> Result<()> {
+            *self.1.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
         fn clear_identity(&self) -> Result<()> {
@@ -554,6 +587,8 @@ mod tests {
         sink: Arc<RecordingSink>,
         handle: EngineHandle,
         identity: PublicIdentity,
+        keychain: Keychain,
+        engine: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Node {
@@ -563,21 +598,41 @@ mod tests {
         }
 
         fn start_preferring(name: &str, port: u16) -> Self {
+            Self::launch(name, port, Keychain::default())
+        }
+
+        /// The app is killed, and opened again on `port`.
+        ///
+        /// Killed means no goodbye: nobody it was connected to is told.
+        fn restart(mut self, port: u16) -> Self {
+            let keychain = self.keychain.clone();
+            self.handle.send(Command::Shutdown);
+            self.engine.take().expect("running").join().expect("engine thread");
+            drop(self);
+            Self::launch("restarted", port, keychain)
+        }
+
+        fn launch(name: &str, port: u16, keychain: Keychain) -> Self {
             let quic = Arc::new(QuicTransport::preferring_port(port).expect("transport"));
             let port = quic.listen(PathKind::Lan).expect("listening");
             let sink = Arc::new(RecordingSink::new());
             let (mut engine, handle) = Engine::new(
                 AnvilConfig::default(),
-                Arc::new(Phone(quic.clone())),
+                Arc::new(Phone(quic.clone(), keychain.clone())),
                 sink.clone(),
                 Arc::new(SystemClock::new()),
                 PeerId::UNSPECIFIED,
             );
             quic.set_handle(handle.clone());
-            engine.handle_command(Command::CreateProfile { display_name: name.into() });
+            engine.handle_command(Command::Platform(PlatformEvent::LifecycleChanged {
+                foreground: true,
+            }));
+            if engine.profile().is_none() {
+                engine.handle_command(Command::CreateProfile { display_name: name.into() });
+            }
             let identity = PublicIdentity::new(engine.profile().expect("profile").public_key);
-            std::thread::spawn(move || engine.run());
-            Self { port, quic, sink, handle, identity }
+            let engine = Some(std::thread::spawn(move || engine.run()));
+            Self { port, quic, sink, handle, identity, keychain, engine }
         }
 
         fn discover(&self, other: &Self) {
@@ -605,6 +660,12 @@ mod tests {
                 assert!(Instant::now() < deadline, "no {what}; saw {:#?}", self.sink.events());
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+
+        fn met_someone(events: &[Event]) -> bool {
+            events.iter().any(
+                |event| matches!(event, Event::PeerDiscovered { peer } if peer.peer_id.is_some()),
+            )
         }
 
         fn received(&self) -> Vec<String> {
@@ -636,11 +697,7 @@ mod tests {
         alice.discover(&bob);
         bob.discover(&alice);
         for node in [&alice, &bob] {
-            node.wait_for("authenticated peer", |events| {
-                events.iter().any(
-                    |event| matches!(event, Event::PeerDiscovered { peer } if peer.peer_id.is_some()),
-                )
-            });
+            node.wait_for("authenticated peer", Node::met_someone);
         }
         (alice, bob)
     }
@@ -713,6 +770,136 @@ mod tests {
             alice.say(&bob, body);
         }
         bob.wait_for("burst in order", |_| bob.received() == sent);
+    }
+
+    fn assert_talking(alice: &Node, bob: &Node) {
+        for node in [alice, bob] {
+            node.wait_for("authenticated peer", Node::met_someone);
+        }
+        // Whoever noticed first may still be swapping links, so keep asking.
+        for (from, to) in [(alice, bob), (bob, alice)] {
+            to.wait_for("a message", |_| {
+                from.say(to, "back again");
+                std::thread::sleep(Duration::from_millis(100));
+                !to.received().is_empty()
+            });
+        }
+        for node in [alice, bob] {
+            let alarms: Vec<_> = node
+                .sink
+                .events()
+                .into_iter()
+                .filter(|event| matches!(event, Event::Error { .. }))
+                .collect();
+            assert!(alarms.is_empty(), "reconnecting is not the user's problem: {alarms:?}");
+        }
+    }
+
+    /// Someone who stopped being discoverable does not answer strangers.
+    #[test]
+    fn strangers_are_not_answered_while_hidden() {
+        let (alice, bob) = (Node::start("Alice"), Node::start("Bob"));
+        bob.discover(&alice);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!Node::met_someone(&bob.sink.events()));
+        assert!(!Node::met_someone(&alice.sink.events()));
+
+        // Until they are discoverable again, and find each other.
+        alice.handle.send(Command::StartDiscovery);
+        alice.discover(&bob);
+        assert_talking(&alice, &bob);
+    }
+
+    /// The restarted phone sees everyone afresh. Everyone else has had it on
+    /// their list all along, and still believes in the link that died.
+    #[test]
+    fn a_restarted_phone_reconnects() {
+        let (alice, bob) = connected_pair();
+        let port = bob.port;
+        let bob = bob.restart(port);
+        alice.discover(&bob);
+        bob.discover(&alice);
+        assert_talking(&alice, &bob);
+    }
+
+    /// Discovery only speaks up when something changes, so the phone that
+    /// stayed may hear nothing new. Being dialled has to be enough.
+    #[test]
+    fn a_restarted_phone_reconnects_without_being_rediscovered() {
+        let (alice, bob) = connected_pair();
+        let port = bob.port;
+        let bob = bob.restart(port);
+        bob.discover(&alice);
+        assert_talking(&alice, &bob);
+    }
+
+    #[test]
+    fn a_restarted_phone_reconnects_from_another_port() {
+        let (alice, bob) = connected_pair();
+        alice.handle.send(Command::StartDiscovery);
+        let bob = bob.restart(0);
+        bob.discover(&alice);
+        assert_talking(&alice, &bob);
+    }
+
+    /// Both apps are fine and the link between them is not, as after a minute
+    /// with no Wi-Fi. Nobody is discovered again.
+    #[test]
+    fn a_dropped_link_is_restored() {
+        let (alice, bob) = connected_pair();
+        for node in [&alice, &bob] {
+            for link in node.quic.links.lock().unwrap().open.values() {
+                link.connection.close(0u32.into(), b"out of range");
+            }
+        }
+        assert_talking(&alice, &bob);
+    }
+
+    /// Only one side may notice. The other has to let go of a working link.
+    #[test]
+    fn a_link_lost_by_one_side_is_restored() {
+        let (alice, bob) = connected_pair();
+        for link in alice.quic.links.lock().unwrap().open.values() {
+            link.connection.close(0u32.into(), b"gone");
+        }
+        assert_talking(&alice, &bob);
+        for node in [&alice, &bob] {
+            assert_eq!(node.quic.links.lock().unwrap().open.len(), 1, "old links are closed");
+        }
+    }
+
+    #[test]
+    fn one_phone_finding_the_other_is_enough() {
+        let (alice, bob) = (Node::start("Alice"), Node::start("Bob"));
+        alice.handle.send(Command::StartDiscovery);
+        bob.discover(&alice);
+        assert_talking(&alice, &bob);
+    }
+
+    /// Nobody on a call with a phone that restarted is on a call any more.
+    #[test]
+    fn a_restart_ends_the_call() {
+        let (alice, bob) = connected_pair();
+        alice.handle.send(Command::CallPeer { peer_id: bob.identity.peer_id() });
+        bob.wait_for("ringing", |events| {
+            events.iter().any(|event| {
+                matches!(event, Event::CallStateChanged { state: CallState::Incoming { .. }, .. })
+            })
+        });
+        bob.handle.send(Command::AcceptCall);
+        alice.wait_for("answer", |events| {
+            events.iter().any(|event| {
+                matches!(event, Event::CallStateChanged { state: CallState::Active { .. }, .. })
+            })
+        });
+        let port = bob.port;
+        let bob = bob.restart(port);
+        bob.discover(&alice);
+        alice.wait_for("end of the call", |events| {
+            events.iter().any(|event| {
+                matches!(event, Event::CallFinished { reason: CallEnded::Unreachable, .. })
+            })
+        });
     }
 
     /// When the other phone goes, saying "sent" would be a lie.

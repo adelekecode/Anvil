@@ -17,13 +17,13 @@ use anvil_core::chat::Conversation;
 use anvil_core::crypto::PublicIdentity;
 use anvil_core::diagnostics::Counters;
 use anvil_core::discovery::{Advertisement, PeerAdvertisement};
-use anvil_core::peer::CallState;
+use anvil_core::peer::{CallEnded, CallState};
 use anvil_core::platform::{
     AudioAdapter, Capabilities, DiscoveryAdapter, KeyStoreAdapter, TransportAdapter,
 };
 use anvil_core::transport::{Endpoint, PathKind};
 use anvil_core::{
-    AnvilConfig, AudioConfig, Command, Engine, Event, MediaTimestamp, PathId, PeerId,
+    AnvilConfig, AudioConfig, Clock, Command, Engine, Event, MediaTimestamp, PathId, PeerId,
     PlatformAdapter, PlatformEvent, RecordingSink, Result, TestClock,
 };
 
@@ -47,6 +47,7 @@ struct Phone {
     speaker: Mutex<Vec<i16>>,
     microphone_on: Mutex<bool>,
     /// What is still there after the app restarts.
+    identity: Mutex<Option<Vec<u8>>>,
     contacts: Mutex<Option<Vec<u8>>>,
 }
 
@@ -115,9 +116,10 @@ impl AudioAdapter for Phone {
 
 impl KeyStoreAdapter for Phone {
     fn load_identity(&self) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        Ok(self.identity.lock().unwrap().clone())
     }
-    fn store_identity(&self, _bytes: &[u8]) -> Result<()> {
+    fn store_identity(&self, bytes: &[u8]) -> Result<()> {
+        *self.identity.lock().unwrap() = Some(bytes.to_vec());
         Ok(())
     }
     fn clear_identity(&self) -> Result<()> {
@@ -310,6 +312,49 @@ impl Nearby {
                 _ => None,
             })
             .expect("diagnostics")
+    }
+
+    /// The app is killed and opened again, and everyone's link to it breaks.
+    fn restart(&mut self, device: usize) {
+        let (mut engine, _handle) = Engine::new(
+            AnvilConfig::default(),
+            self.phones[device].clone(),
+            self.sinks[device].clone(),
+            self.clock.clone(),
+            PeerId::UNSPECIFIED,
+        );
+        engine.handle_command(Command::Platform(PlatformEvent::LifecycleChanged {
+            foreground: true,
+        }));
+        *self.phones[device].microphone_on.lock().unwrap() = false;
+        self.engines[device] = engine;
+        let broken: Vec<_> = self.links.keys().filter(|(end, _)| *end == device).copied().collect();
+        for end in broken {
+            if let Some((other, path)) = self.links.remove(&end) {
+                self.links.remove(&(other, path));
+                self.lose(other, path);
+            }
+        }
+    }
+
+    fn lose(&mut self, device: usize, path: PathId) {
+        self.engines[device].handle_command(Command::Platform(PlatformEvent::PathLost {
+            path,
+            reason: "timed out".into(),
+        }));
+    }
+
+    /// Let time pass with nothing happening.
+    fn wait(&mut self, time: Duration) {
+        self.clock.advance(time);
+        for engine in &mut self.engines {
+            engine.tick();
+        }
+    }
+
+    /// Whether a device has tried to connect since last asked.
+    fn dialled(&self, device: usize) -> bool {
+        self.phones[device].dialled.lock().unwrap().take().is_some()
     }
 
     /// Who a device lists as a connection, by name.
@@ -579,4 +624,64 @@ fn contacts_are_still_there_after_a_restart() {
     restarted.handle_command(Command::ForgetContact { peer_id: nearby.id(1) });
     assert!(restarted.known_peers().contacts().is_empty());
     assert_eq!(nearby.phones[0].contacts.lock().unwrap().as_deref(), Some(&[1u8][..]));
+}
+
+#[test]
+fn a_member_who_restarts_can_rejoin_and_hear_the_room() {
+    let mut nearby = Nearby::new(&["Alice", "Bob"]);
+    nearby.introduce(0, 1);
+    nearby.command(0, Command::CreateRoom);
+    let code = nearby.engines[0].join_code().expect("code").formatted();
+    let room_id = nearby.engines[0].room().expect("room").room_id;
+    let join = || Command::JoinRoom { room_id, credential: Some(code.clone().into_bytes()) };
+    nearby.command(1, join());
+    nearby.talk(0);
+    assert!(nearby.heard(1), "the room should carry voice to begin with");
+
+    nearby.restart(1);
+    nearby.introduce(0, 1);
+    nearby.command(1, join());
+    nearby.talk(0);
+    assert!(nearby.heard(1), "Bob came back to a silent room");
+    nearby.talk(1);
+    assert!(nearby.heard(0), "nobody hears Bob since he came back");
+}
+
+#[test]
+fn losing_the_link_ends_the_call() {
+    let mut nearby = Nearby::new(&["Alice", "Bob"]);
+    nearby.introduce(0, 1);
+    nearby.connect_call(0, 1);
+
+    nearby.restart(1);
+
+    assert!(!nearby.engines[0].call().is_active());
+    assert!(!*nearby.phones[0].microphone_on.lock().unwrap(), "still listening to Alice");
+    assert!(nearby.sinks[0]
+        .events()
+        .iter()
+        .any(|event| matches!(event, Event::CallFinished { reason: CallEnded::Unreachable, .. })));
+}
+
+#[test]
+fn a_lost_peer_is_retried_less_and_less_until_they_are_gone() {
+    let mut nearby = Nearby::new(&["Alice", "Bob"]);
+    nearby.introduce(0, 1);
+    let path = nearby.links.keys().find(|(device, _)| *device == 0).expect("link").1;
+    nearby.wait(Duration::from_millis(20));
+    nearby.lose(0, path);
+    assert!(!nearby.dialled(0), "not in the same breath");
+
+    let started = nearby.clock.now();
+    let mut attempts = Vec::new();
+    for _ in 0..600 {
+        nearby.wait(Duration::from_millis(100));
+        let path = *nearby.phones[0].dialled.lock().unwrap();
+        if nearby.dialled(0) {
+            attempts.push(nearby.clock.now().saturating_since(started).as_secs());
+            nearby.lose(0, path.expect("a path"));
+        }
+    }
+    assert_eq!(attempts, [1, 3, 7, 15, 23], "1s, 2s, 4s, then every 8s, until Bob expires");
+    assert!(nearby.engines[0].peers().is_empty());
 }

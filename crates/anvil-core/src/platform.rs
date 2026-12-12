@@ -53,6 +53,16 @@ pub enum PlatformEvent {
         handle: String,
     },
 
+    /// Someone connected to us, and we have no open path to them.
+    ///
+    /// Each side sends only on the path it opened, so until we dial back
+    /// neither can be heard. Arrives for a peer we have not discovered, and for
+    /// one whose side of the link is gone, which may be the first we know of it.
+    PeerDialled {
+        /// Where they are, as [`TransportAdapter::connect`] takes it.
+        endpoint: Endpoint,
+    },
+
     /// A path finished establishing and can carry traffic.
     PathEstablished {
         /// Core-assigned id, echoed back from the connect request.

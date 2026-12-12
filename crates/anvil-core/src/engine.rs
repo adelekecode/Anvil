@@ -63,6 +63,18 @@ use crate::{AnvilConfig, AppState, Event, EventSink, PeerId, RoomId};
 /// jittery on its own.
 const TICK: core::time::Duration = core::time::Duration::from_millis(20);
 
+/// Wait before the first attempt to restore a lost link, doubling with each
+/// failure up to [`SLOWEST_REDIAL`].
+const FIRST_REDIAL: core::time::Duration = core::time::Duration::from_secs(1);
+const SLOWEST_REDIAL: core::time::Duration = core::time::Duration::from_secs(8);
+
+/// A link being restored.
+#[derive(Debug)]
+struct Redial {
+    due: Monotonic,
+    wait: core::time::Duration,
+}
+
 /// Extract a human-readable message from a caught panic payload.
 fn panic_message(error: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = error.downcast_ref::<String>() {
@@ -79,6 +91,16 @@ fn provisional_peer_id(fingerprint: DiscoveryFingerprint) -> PeerId {
     bytes[..fingerprint.len()].copy_from_slice(&fingerprint);
     // Domain-separate this routing-only sentinel from any ordinary padded key.
     bytes[31] = 0xA1;
+    PeerId(bytes)
+}
+
+/// As [`provisional_peer_id`], for someone who dialled us before we found them.
+fn undiscovered_peer_id(endpoint: &crate::transport::Endpoint) -> PeerId {
+    let mut bytes = [0u8; 32];
+    for (slot, byte) in bytes[..31].iter_mut().zip(endpoint.address.bytes()) {
+        *slot = byte;
+    }
+    bytes[31] = 0xA2;
     PeerId(bytes)
 }
 
@@ -304,9 +326,11 @@ pub struct Engine {
     history: History,
 
     peers: PeerTable,
-    /// QUIC paths opened from unauthenticated discovery sightings, keyed until
-    /// the identity handshake promotes them to a real peer id.
-    pending_paths: std::collections::HashMap<crate::PathId, DiscoveryFingerprint>,
+    /// QUIC paths whose peer has yet to prove who they are, and who discovery
+    /// says they should be. `None` for someone who dialled us undiscovered.
+    pending_paths: std::collections::HashMap<crate::PathId, Option<DiscoveryFingerprint>>,
+    /// Peers still nearby whose link was lost.
+    redials: std::collections::HashMap<DiscoveryFingerprint, Redial>,
     #[cfg(feature = "crypto")]
     handshakes: std::collections::HashMap<crate::PathId, crate::crypto::SessionHandshake>,
     #[cfg(feature = "crypto")]
@@ -395,6 +419,7 @@ impl Engine {
             history: History::new(),
             peers: PeerTable::new(),
             pending_paths: std::collections::HashMap::new(),
+            redials: std::collections::HashMap::new(),
             #[cfg(feature = "crypto")]
             handshakes: std::collections::HashMap::new(),
             #[cfg(feature = "crypto")]
@@ -581,10 +606,12 @@ impl Engine {
             self.peers.still_here(peer, now);
         }
         for peer in self.peers.expire(now, crate::discovery::PEER_TTL) {
+            self.redials.remove(&peer.fingerprint);
             if let Some(peer_id) = peer.peer_id {
                 self.sink.emit(Event::PeerLost { peer_id });
             }
         }
+        self.redial_lost_peers(now);
 
         for change in self.transport.evaluate(now) {
             self.counters.path_switches += 1;
@@ -1340,20 +1367,20 @@ impl Engine {
                         self.sink.emit(Event::PeerDiscovered { peer: peer.clone() });
                     }
                 }
-                if outcome != crate::discovery::SightingOutcome::Refreshed {
-                    let provisional = provisional_peer_id(advertisement.advertisement.fingerprint);
-                    let path = self.transport.add_candidate(
-                        provisional,
-                        advertisement.endpoint.clone(),
-                        0,
-                        now,
-                    );
-                    self.pending_paths.insert(path, advertisement.advertisement.fingerprint);
-                    if let Err(error) = self.platform.connect(path, &advertisement.endpoint) {
-                        self.emit_error("transport", &error);
-                        let _ = self.transport.on_lost(path, now);
-                    }
+                // Seen again is not the same as still connected.
+                self.dial(Some(fingerprint), advertisement.endpoint, now);
+            }
+
+            PlatformEvent::PeerDialled { endpoint } => {
+                let known = self.peers.at(&endpoint);
+                // Someone who asked not to be found does not introduce
+                // themselves to strangers.
+                if known.is_none() && self.state == AppState::Idle {
+                    return;
                 }
+                // Dial even if we think we are linked. They had no need to call
+                // if that link still worked for them.
+                self.open_path(known, endpoint, now);
             }
 
             PlatformEvent::PeerAdvertisementLost { .. } => {
@@ -1364,6 +1391,11 @@ impl Engine {
             }
 
             PlatformEvent::PathEstablished { path, max_datagram_size } => {
+                if self.transport.path(path).is_none() {
+                    // Given up on while it was still opening.
+                    let _ = self.platform.close(path);
+                    return;
+                }
                 self.transport.on_established(path, max_datagram_size, now);
                 #[cfg(feature = "crypto")]
                 if let (Some(fingerprint), Some(identity)) =
@@ -1380,15 +1412,7 @@ impl Engine {
 
             PlatformEvent::PathLost { path, reason } => {
                 tracing::debug!(?path, %reason, "path lost");
-                if let Some(peer) = self.transport.on_lost(path, now) {
-                    // The active path for this peer died: re-evaluate now
-                    // rather than waiting for the tick. Every millisecond here
-                    // is silence someone hears.
-                    if self.room.is_some() {
-                        self.set_state(AppState::Reconnecting);
-                    }
-                    let _ = peer;
-                }
+                self.lose_path(path, now);
             }
 
             PlatformEvent::DatagramReceived { path, data } => {
@@ -1447,6 +1471,122 @@ impl Engine {
                 }
                 tracing::info!(foreground, "lifecycle changed");
             }
+        }
+    }
+
+    /// Open a path to a discovered peer, unless one works or is on its way.
+    fn dial(
+        &mut self,
+        fingerprint: Option<DiscoveryFingerprint>,
+        endpoint: crate::transport::Endpoint,
+        now: Monotonic,
+    ) {
+        let linked = fingerprint.is_some_and(|fingerprint| {
+            let confirmed = self.peers.get(&fingerprint).and_then(|peer| peer.peer_id);
+            [Some(provisional_peer_id(fingerprint)), confirmed]
+                .into_iter()
+                .flatten()
+                .any(|peer| self.transport.is_linked(peer, endpoint.kind))
+        });
+        if !linked {
+            self.open_path(fingerprint, endpoint, now);
+        }
+    }
+
+    fn open_path(
+        &mut self,
+        fingerprint: Option<DiscoveryFingerprint>,
+        endpoint: crate::transport::Endpoint,
+        now: Monotonic,
+    ) {
+        // Both sides often dial at once, and one path from each is enough.
+        if self.transport.is_dialling(&endpoint) {
+            return;
+        }
+        let peer = fingerprint.map_or_else(|| undiscovered_peer_id(&endpoint), provisional_peer_id);
+        let path = self.transport.add_candidate(peer, endpoint.clone(), 0, now);
+        self.pending_paths.insert(path, fingerprint);
+        if let Err(error) = self.platform.connect(path, &endpoint) {
+            self.emit_error("transport", &error);
+            self.lose_path(path, now);
+        }
+    }
+
+    /// A path is gone. Clean up after it, and try to get its peer back.
+    fn lose_path(&mut self, path: crate::PathId, now: Monotonic) {
+        let Some(owner) = self.transport.peer_for_path(path) else { return };
+        let fingerprint = match self.pending_paths.get(&path) {
+            Some(expected) => *expected,
+            None => self.peers.by_peer_id(owner).map(|peer| peer.fingerprint),
+        };
+        let was_active = self.transport.on_lost(path, now).is_some();
+        self.forget_path(path);
+
+        if was_active {
+            // Re-evaluate now rather than waiting for the tick. Every
+            // millisecond here is silence someone hears.
+            let _ = self.transport.evaluate(now);
+            if self.transport.active_path(owner).is_none() {
+                if self.room.is_some() {
+                    self.set_state(AppState::Reconnecting);
+                }
+                self.lose_call_with(owner);
+            }
+        }
+
+        if let Some(fingerprint) = fingerprint {
+            let wait = self
+                .redials
+                .get(&fingerprint)
+                .map_or(FIRST_REDIAL, |last| (last.wait * 2).min(SLOWEST_REDIAL));
+            self.redials.insert(fingerprint, Redial { due: now + wait, wait });
+        }
+    }
+
+    /// Drop what is kept per path. The peer's identity and trust are not.
+    fn forget_path(&mut self, path: crate::PathId) {
+        self.pending_paths.remove(&path);
+        #[cfg(feature = "crypto")]
+        {
+            self.handshakes.remove(&path);
+            self.secure_control.remove(&path);
+        }
+    }
+
+    /// Try again to reach peers who are still nearby.
+    ///
+    /// Discovery will not prompt this: it reports changes, and a peer whose
+    /// link broke has usually not changed. Stops once they are reached or
+    /// expire, after which either side finding the other starts afresh.
+    fn redial_lost_peers(&mut self, now: Monotonic) {
+        let due: Vec<DiscoveryFingerprint> = self
+            .redials
+            .iter()
+            .filter(|(_, redial)| redial.due <= now)
+            .map(|(fingerprint, _)| *fingerprint)
+            .collect();
+        for fingerprint in due {
+            let Some(peer) = self.peers.get(&fingerprint) else {
+                self.redials.remove(&fingerprint);
+                continue;
+            };
+            let endpoints = peer.endpoints.clone();
+            // Not due again unless this attempt fails too.
+            if let Some(redial) = self.redials.get_mut(&fingerprint) {
+                redial.due = Monotonic(u64::MAX);
+            }
+            for (_, endpoint) in endpoints {
+                self.dial(Some(fingerprint), endpoint, now);
+            }
+        }
+    }
+
+    /// A call cannot outlive the link to the person on it. QUIC rides out
+    /// short gaps by itself, so by now they have been silent for half a minute
+    /// or their app has restarted and knows nothing of the call.
+    fn lose_call_with(&mut self, peer: PeerId) {
+        if self.call.peer() == Some(peer) {
+            self.finish_remote_call(CallEnded::Unreachable);
         }
     }
 
@@ -1616,12 +1756,22 @@ impl Engine {
         path: crate::PathId,
         established: crate::crypto::EstablishedSession,
     ) {
-        let Some(fingerprint) = self.pending_paths.remove(&path) else { return };
+        if self.pending_paths.remove(&path).is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let peer_id = established.peer_id;
+        let fingerprint = PublicIdentity::new(established.public_key).fingerprint();
         self.secure_control.insert(
             path,
             crate::crypto::SecureControl::new(established.send_key, established.receive_key),
         );
-        self.transport.confirm_peer(path, established.peer_id, self.clock.now());
+        self.transport.confirm_peer(path, peer_id, now);
+        if let Some(endpoint) = self.transport.path(path).map(|path| path.endpoint.clone()) {
+            self.peers.reached(fingerprint, endpoint, now);
+        }
+        self.replace_older_paths(path, peer_id);
+        self.redials.remove(&fingerprint);
         self.peers.confirm(fingerprint, established.peer_id, established.display_name.clone());
         self.record_authenticated_peer(
             established.peer_id,
@@ -1631,17 +1781,31 @@ impl Engine {
         if let Some(peer) = self.peers.get(&fingerprint) {
             self.sink.emit(Event::PeerDiscovered { peer: peer.clone() });
         }
-        let _ = self.transport.evaluate(self.clock.now());
+        let _ = self.transport.evaluate(now);
+        if self.state == AppState::Reconnecting {
+            self.set_state(AppState::Connected);
+        }
+    }
+
+    /// Let go of any link this one replaces, now that the peer has proven the
+    /// new one is theirs.
+    #[cfg(feature = "crypto")]
+    fn replace_older_paths(&mut self, path: crate::PathId, peer: PeerId) {
+        let replaced = self.transport.supersede(path);
+        for old in &replaced {
+            self.forget_path(old.id);
+            let _ = self.platform.close(old.id);
+        }
+        if replaced.iter().any(crate::transport::Path::is_usable) {
+            self.lose_call_with(peer);
+        }
     }
 
     #[cfg(feature = "crypto")]
     fn fail_handshake(&mut self, path: crate::PathId, error: &crate::Error) {
         self.emit_error("crypto", error);
-        self.handshakes.remove(&path);
-        self.secure_control.remove(&path);
-        self.pending_paths.remove(&path);
         let _ = self.platform.close(path);
-        let _ = self.transport.on_lost(path, self.clock.now());
+        self.lose_path(path, self.clock.now());
     }
 
     #[cfg(feature = "crypto")]
@@ -1795,8 +1959,8 @@ impl Engine {
     /// Perform the host side of admission: epoch advance, membership update,
     /// `RoomAccept`, and the host's fresh media key for the new epoch.
     ///
-    /// Idempotent for already-admitted peers so a duplicate `RoomJoin` from a
-    /// confused joiner does not double-rotate the epoch or leak a new key.
+    /// An already-admitted peer is sent the current key again, not a new one:
+    /// a duplicate `RoomJoin` must not rotate the epoch for everybody else.
     #[cfg(feature = "crypto")]
     fn admit_member(&mut self, peer: PeerId, display_name: String) {
         let now = self.clock.now();
@@ -1807,10 +1971,17 @@ impl Engine {
             let Some(room) = self.room.as_mut() else { return };
 
             if room.participant(peer).is_some() {
-                let epoch = room.epoch.0;
+                // Asking again means they have lost what they were given,
+                // most likely because their app restarted.
+                let epoch = room.epoch;
                 let room_id = *room.room_id.as_bytes();
-                let _ = self
-                    .send_control(peer, crate::crypto::AppControl::RoomAccept { room_id, epoch });
+                let (key, salt) = self.keys.own_key_for_epoch(epoch);
+                for message in [
+                    crate::crypto::AppControl::RoomAccept { room_id, epoch: epoch.0 },
+                    crate::crypto::AppControl::MediaKey { epoch: epoch.0, key, salt },
+                ] {
+                    let _ = self.send_control(peer, message);
+                }
                 return;
             }
 

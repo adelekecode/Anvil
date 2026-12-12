@@ -82,4 +82,10 @@ impl Path {
     pub const fn is_usable(&self) -> bool {
         self.state.is_usable()
     }
+
+    /// Whether this path is still being established.
+    #[must_use]
+    pub const fn is_opening(&self) -> bool {
+        matches!(self.state, PathState::Candidate | PathState::Connecting)
+    }
 }

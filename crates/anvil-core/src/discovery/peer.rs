@@ -162,6 +162,33 @@ impl PeerTable {
         }
     }
 
+    /// Note where a peer was reached, adding them if they found us before we
+    /// found them.
+    pub fn reached(&mut self, fingerprint: Fingerprint, endpoint: Endpoint, now: Monotonic) {
+        let peer = self.peers.entry(fingerprint).or_insert_with(|| DiscoveredPeer {
+            fingerprint,
+            peer_id: None,
+            display_name: String::new(),
+            room_hint: None,
+            endpoints: Vec::new(),
+            first_seen: now,
+            last_seen: now,
+            confirmed: false,
+        });
+        peer.last_seen = now;
+        peer.endpoints.retain(|(kind, _)| *kind != endpoint.kind);
+        peer.endpoints.push((endpoint.kind, endpoint));
+    }
+
+    /// Who was last seen at an endpoint.
+    #[must_use]
+    pub fn at(&self, endpoint: &Endpoint) -> Option<Fingerprint> {
+        self.peers
+            .values()
+            .find(|peer| peer.endpoint(endpoint.kind) == Some(endpoint))
+            .map(|peer| peer.fingerprint)
+    }
+
     /// Promote a peer to confirmed after a successful handshake.
     ///
     /// Returns false if we have never seen an advertisement from this

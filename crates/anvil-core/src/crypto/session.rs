@@ -35,7 +35,9 @@ pub struct EstablishedSession {
 
 /// State for one provisional QUIC path.
 pub struct SessionHandshake {
-    expected_fingerprint: Fingerprint,
+    /// Who this should be. Someone who dialled us undiscovered says so in their
+    /// Hello, and then has to prove it like everyone else.
+    expected_fingerprint: Option<Fingerprint>,
     local_nonce: [u8; 32],
     remote_nonce: Option<[u8; 32]>,
     ephemeral: StaticSecret,
@@ -53,13 +55,14 @@ impl core::fmt::Debug for SessionHandshake {
 }
 
 impl SessionHandshake {
-    /// Start a challenge exchange for the fingerprint seen during discovery.
+    /// Start a challenge exchange for the fingerprint seen during discovery, or
+    /// `None` if the peer found us first.
     #[must_use]
-    pub fn new(expected_fingerprint: Fingerprint) -> Self {
+    pub fn new(expected_fingerprint: impl Into<Option<Fingerprint>>) -> Self {
         let mut local_nonce = [0u8; 32];
         OsRng.fill_bytes(&mut local_nonce);
         Self {
-            expected_fingerprint,
+            expected_fingerprint: expected_fingerprint.into(),
             local_nonce,
             remote_nonce: None,
             ephemeral: StaticSecret::random_from_rng(OsRng),
@@ -96,7 +99,12 @@ impl SessionHandshake {
             }
             .into());
         }
-        if record[6..14] != self.expected_fingerprint {
+        let mut claimed = Fingerprint::default();
+        claimed.copy_from_slice(&record[6..14]);
+        if claimed == identity.public().fingerprint() {
+            return Err(CryptoError::HandshakeFailed("our own identity, reflected").into());
+        }
+        if *self.expected_fingerprint.get_or_insert(claimed) != claimed {
             return Err(CryptoError::HandshakeFailed("discovery fingerprint mismatch").into());
         }
         let mut remote_nonce = [0u8; 32];
@@ -138,7 +146,7 @@ impl SessionHandshake {
         let mut public_key = [0u8; 32];
         public_key.copy_from_slice(&record[5..37]);
         let public = PublicIdentity::new(public_key);
-        if public.fingerprint() != self.expected_fingerprint {
+        if Some(public.fingerprint()) != self.expected_fingerprint {
             return Err(CryptoError::HandshakeFailed("identity does not match discovery").into());
         }
         let mut ephemeral_key = [0u8; 32];

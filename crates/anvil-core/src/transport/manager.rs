@@ -116,6 +116,51 @@ impl TransportManager {
         id
     }
 
+    /// Whether a peer has a path of this kind that works or may yet.
+    #[must_use]
+    pub fn is_linked(&self, peer: PeerId, kind: PathKind) -> bool {
+        self.peers.get(&peer).is_some_and(|connection| {
+            connection.paths.values().any(|p| p.kind == kind && (p.is_usable() || p.is_opening()))
+        })
+    }
+
+    /// Whether we are already dialling this endpoint, for anyone.
+    #[must_use]
+    pub fn is_dialling(&self, endpoint: &Endpoint) -> bool {
+        self.peers
+            .values()
+            .flat_map(|connection| connection.paths.values())
+            .any(|path| path.is_opening() && path.endpoint == *endpoint)
+    }
+
+    /// Keep one path and drop the peer's others of its kind, returning them.
+    ///
+    /// For a peer who has just proven who they are on a new path. They would
+    /// not have opened it if the old one still worked for them.
+    pub fn supersede(&mut self, path: PathId) -> Vec<Path> {
+        let Some(connection) =
+            self.peers.values_mut().find(|connection| connection.paths.contains_key(&path))
+        else {
+            return Vec::new();
+        };
+        let kind = connection.paths[&path].kind;
+        let old: Vec<PathId> = connection
+            .paths
+            .values()
+            .filter(|other| other.id != path && other.kind == kind)
+            .map(|other| other.id)
+            .collect();
+        connection.active = connection.active.filter(|active| !old.contains(active));
+        connection.standby = connection.standby.filter(|standby| !old.contains(standby));
+        old.iter().filter_map(|id| connection.paths.remove(id)).collect()
+    }
+
+    /// Look up a path by id.
+    #[must_use]
+    pub fn path(&self, id: PathId) -> Option<&Path> {
+        self.peers.values().find_map(|connection| connection.paths.get(&id))
+    }
+
     /// Mark a path ready once the adapter reports it established.
     pub fn on_established(&mut self, path: PathId, max_datagram_size: usize, now: Monotonic) {
         if let Some(p) = self.path_mut(path) {
