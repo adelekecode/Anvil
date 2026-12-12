@@ -48,6 +48,32 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::sync::{Arc, Condvar, Mutex};
 
+// Keep audiopus_sys as a direct dependency of this cdylib. `anvil-core` uses
+// Opus transitively, but Cargo does not propagate audiopus_sys's native
+// `-l opus` directive through an rlib when linking the final Android shared
+// library. Referencing the sys crate here makes its native static archive part
+// of the libanvil_ffi.so link, so the exported Opus symbols are self-contained.
+#[cfg(all(feature = "opus", target_os = "android"))]
+use audiopus_sys as _;
+
+// `audiopus_sys` supplies the archive search path, but its build-script
+// `rustc-link-lib` metadata is not forwarded through `anvil-core`'s rlib when
+// Cargo links this cdylib. Keep the native link contract explicit here.
+#[cfg(all(feature = "opus", target_os = "android"))]
+#[link(name = "opus", kind = "static")]
+unsafe extern "C" {
+    fn opus_decode();
+}
+
+#[cfg(all(feature = "opus", target_os = "android"))]
+#[inline(never)]
+fn keep_opus_linked() {
+    // A declaration alone does not create a relocation, so the native linker
+    // can still discard the archive. Keep a real, opaque reference in the
+    // cdylib; the call is reached only after Android has loaded the library.
+    std::hint::black_box(opus_decode as usize);
+}
+
 use anvil_core::{
     AnvilConfig, Command, Engine, EngineHandle, Event, EventSink, PeerId, SystemClock,
 };
@@ -195,6 +221,9 @@ fn install_panic_hook() {
 /// `config_json`, if non-null, must be a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn anvil_init(config_json: *const c_char) -> *mut AnvilSession {
+    #[cfg(all(feature = "opus", target_os = "android"))]
+    keep_opus_linked();
+
     install_panic_hook();
 
     let result = std::panic::catch_unwind(|| {

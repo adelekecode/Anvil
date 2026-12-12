@@ -68,6 +68,7 @@ name = "anvil-ffi"
 version = "0.1.0"
 dependencies = [
  "anvil-core",
+ "audiopus_sys",
  "bytes",
  "jni 0.21.1",
  "quinn",
