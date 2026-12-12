@@ -22,8 +22,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../screens/call_screen.dart';
+import '../screens/chat_screen.dart';
 import '../screens/first_run_screen.dart';
 import '../screens/home_screen.dart';
+import '../models/anvil_event.dart';
+import '../services/alerts.dart';
 import '../services/anvil_api.dart';
 import '../state/anvil_controller.dart';
 
@@ -37,6 +40,8 @@ class AnvilApp extends StatefulWidget {
 class _AnvilAppState extends State<AnvilApp> {
   AnvilApi? _api;
   AnvilController? _controller;
+  Alerts? _alerts;
+  final _navigator = GlobalKey<NavigatorState>();
   Object? _startupError;
 
   @override
@@ -57,9 +62,11 @@ class _AnvilAppState extends State<AnvilApp> {
         await api.dispose();
         return;
       }
+      final controller = AnvilController(api);
       setState(() {
         _api = api;
-        _controller = AnvilController(api);
+        _controller = controller;
+        _alerts = Alerts(controller, onOpenConversation: _openConversation);
       });
     } catch (error) {
       if (!mounted) return;
@@ -67,8 +74,21 @@ class _AnvilAppState extends State<AnvilApp> {
     }
   }
 
+  void _openConversation(ConversationRef conversation, String title) {
+    final controller = _controller;
+    if (controller == null) return;
+    _navigator.currentState?.push(MaterialPageRoute<void>(
+      builder: (_) => ChatScreen(
+        controller: controller,
+        conversation: conversation,
+        title: title,
+      ),
+    ));
+  }
+
   @override
   void dispose() {
+    _alerts?.dispose();
     _controller?.dispose();
     final api = _api;
     if (api != null) unawaited(api.dispose());
@@ -80,6 +100,7 @@ class _AnvilAppState extends State<AnvilApp> {
     return MaterialApp(
       title: 'Anvil',
       debugShowCheckedModeBanner: false,
+      navigatorKey: _navigator,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF2B4C7E),
@@ -87,7 +108,26 @@ class _AnvilAppState extends State<AnvilApp> {
         ),
         useMaterial3: true,
       ),
+      builder: (context, navigator) => _underCalls(navigator!),
       home: _home(),
+    );
+  }
+
+  /// Puts a call above every screen, not just the home screen: it has to be
+  /// answerable from a conversation, and declining returns the user to it.
+  Widget _underCalls(Widget navigator) {
+    final controller = _controller;
+    if (controller == null) return navigator;
+
+    return AnimatedBuilder(
+      animation: controller,
+      child: navigator,
+      builder: (context, navigator) => Stack(
+        children: [
+          navigator!,
+          if (controller.callPhase.isBusy) CallScreen(controller: controller),
+        ],
+      ),
     );
   }
 
@@ -109,13 +149,7 @@ class _AnvilAppState extends State<AnvilApp> {
           return FirstRunScreen(controller: controller);
         }
 
-        return Stack(
-          children: [
-            HomeScreen(controller: controller),
-            if (controller.callPhase.isBusy)
-              CallScreen(controller: controller),
-          ],
-        );
+        return HomeScreen(controller: controller);
       },
     );
   }

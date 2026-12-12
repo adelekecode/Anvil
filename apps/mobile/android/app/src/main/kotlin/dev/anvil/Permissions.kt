@@ -1,9 +1,11 @@
 package dev.anvil
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 /**
@@ -56,4 +58,40 @@ object Permissions {
     private fun granted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) ==
             PackageManager.PERMISSION_GRANTED
+}
+
+/**
+ * Asks for one permission at a time.
+ *
+ * Android refuses a request made while another is still on screen and reports it
+ * as denied, so asking about notifications could cost the app nearby devices.
+ *
+ * Takes an [Activity], not a ComponentActivity, because FlutterActivity is not
+ * one.
+ */
+class PermissionQueue(private val activity: Activity) {
+
+    private val waiting = ArrayDeque<Pair<String, Int>>()
+    private var asking: Int? = null
+
+    /** Safe from any thread; the core asks from its own. */
+    fun request(permission: String, code: Int) = activity.runOnUiThread {
+        if (asking != code && waiting.none { it.second == code }) {
+            waiting.addLast(permission to code)
+            askNext()
+        }
+    }
+
+    fun onResult(code: Int) {
+        if (asking != code) return
+        asking = null
+        askNext()
+    }
+
+    private fun askNext() {
+        if (asking != null) return
+        val (permission, code) = waiting.removeFirstOrNull() ?: return
+        asking = code
+        ActivityCompat.requestPermissions(activity, arrayOf(permission), code)
+    }
 }

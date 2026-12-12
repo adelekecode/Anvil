@@ -43,6 +43,8 @@ class AnvilController extends ChangeNotifier {
   final Map<String, String> _transports = {};
   final Map<String, List<ChatMessage>> _conversations = {};
   final Map<String, int> _unread = {};
+  final _arrivals = StreamController<ChatMessage>.broadcast();
+  ConversationRef? _viewing;
 
   CallPhase _callPhase = CallPhase.idle;
   String? _callPeerId;
@@ -148,6 +150,22 @@ class AnvilController extends ChangeNotifier {
   /// Mark a conversation read.
   void markRead(ConversationRef conversation) {
     if (_unread.remove(conversation.key) != null) notifyListeners();
+  }
+
+  /// Each message from someone else, once, as it arrives.
+  Stream<ChatMessage> get arrivals => _arrivals.stream;
+
+  /// The conversation on screen, which needs no alerts.
+  ConversationRef? get viewing => _viewing;
+  void startViewing(ConversationRef conversation) {
+    _viewing = conversation;
+    _unread.remove(conversation.key);
+    notifyListeners();
+  }
+
+  /// Ignored if another conversation has since been opened on top.
+  void stopViewing(ConversationRef conversation) {
+    if (_viewing == conversation) _viewing = null;
   }
 
   // --- actions ----------------------------------------------------------
@@ -367,6 +385,7 @@ class AnvilController extends ChangeNotifier {
     _conversations[key] = [...existing, message];
     if (!message.outbound) {
       _unread[key] = (_unread[key] ?? 0) + 1;
+      _arrivals.add(message);
     }
   }
 
@@ -418,6 +437,7 @@ class AnvilController extends ChangeNotifier {
   @override
   void dispose() {
     unawaited(_subscription.cancel());
+    unawaited(_arrivals.close());
     super.dispose();
   }
 }

@@ -12,6 +12,7 @@
 // arrives.
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/anvil_event.dart';
 import '../state/anvil_controller.dart';
@@ -40,13 +41,17 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
-    widget.controller.markRead(widget.conversation);
+    // After the frame: this tells listeners, and they may be mid-build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.controller.startViewing(widget.conversation);
+    });
     widget.controller.addListener(_onChanged);
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onChanged);
+    widget.controller.stopViewing(widget.conversation);
     _input.dispose();
     _scroll.dispose();
     super.dispose();
@@ -72,6 +77,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final body = _input.text.trim();
     if (body.isEmpty) return;
 
+    HapticFeedback.lightImpact();
     widget.controller.sendMessage(widget.conversation, body);
     _input.clear();
     _scrollToEnd();

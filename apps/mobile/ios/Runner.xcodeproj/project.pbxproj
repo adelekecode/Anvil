@@ -8,10 +8,18 @@
 
 /* Begin PBXBuildFile section */
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
+		25512B7A7E2E162D160B451F /* SystemCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26611DE1C9A602BEAF75EBC /* SystemCalls.swift */; };
+		30FAF2EF247B43A1055FDE2C /* AnvilActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A76AC624FBA669D7E95EE4F /* AnvilActivity.swift */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
+		795920308BF2AF648F2321EE /* AnvilIsland.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CD45A6F0FD18EF943BD97E9F /* AnvilIsland.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		94E12F18D43F7695113F37A8 /* AnvilActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A76AC624FBA669D7E95EE4F /* AnvilActivity.swift */; };
+		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
+		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
+		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
+		9F875B2959D42AFB7944AA58 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4FCB2DB1EB75817A5F9D65A0 /* Pods_RunnerTests.framework */; };
 		A11B01012F00110100A11B00 /* AnvilPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02012F00120100A11B00 /* AnvilPlatform.swift */; };
 		A11B01022F00110200A11B00 /* PlatformEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02022F00120200A11B00 /* PlatformEvent.swift */; };
 		A11B01032F00110300A11B00 /* LanAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02032F00120300A11B00 /* LanAdapter.swift */; };
@@ -19,14 +27,19 @@
 		A11B01052F00110500A11B00 /* AudioAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02052F00120500A11B00 /* AudioAdapter.swift */; };
 		A11B01062F00110600A11B00 /* LifecycleAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02062F00120600A11B00 /* LifecycleAdapter.swift */; };
 		A11B01072F00110700A11B00 /* AnvilKeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11B02072F00120700A11B00 /* AnvilKeyStore.swift */; };
-		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
-		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
-		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
-		9F875B2959D42AFB7944AA58 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4FCB2DB1EB75817A5F9D65A0 /* Pods_RunnerTests.framework */; };
+		AFABF222E304EF2AFB2A0406 /* AnvilIsland.swift in Sources */ = {isa = PBXBuildFile; fileRef = D483656DFF3A19F7B46A0E1B /* AnvilIsland.swift */; };
 		B923A12915AAA8A4C649ACB4 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F91C437D0E333D7E44B234E0 /* Pods_Runner.framework */; };
+		CDEBE12685275FAEBDD3A229 /* AnvilAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47FA8350BD8F52281B162291 /* AnvilAlerts.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		0E3C058BD90EC630462147FD /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8267FE2E31C598BD3FB87B27;
+			remoteInfo = AnvilIsland;
+		};
 		331C8085294A63A400263BE5 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
@@ -37,6 +50,17 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		33BA8AB80176D44983421BFE /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				795920308BF2AF648F2321EE /* AnvilIsland.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		9705A1C41CF9048500538489 /* Embed Frameworks */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -56,6 +80,8 @@
 		331C8081294A63A400263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = AppFrameworkInfo.plist; path = Flutter/AppFrameworkInfo.plist; sourceTree = "<group>"; };
 		3EDA30ADE7805559668FA112 /* Pods-Runner.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.release.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"; sourceTree = "<group>"; };
+		47FA8350BD8F52281B162291 /* AnvilAlerts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnvilAlerts.swift; sourceTree = "<group>"; };
+		4A76AC624FBA669D7E95EE4F /* AnvilActivity.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnvilActivity.swift; sourceTree = "<group>"; };
 		4FCB2DB1EB75817A5F9D65A0 /* Pods_RunnerTests.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_RunnerTests.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Runner-Bridging-Header.h"; sourceTree = "<group>"; };
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -69,6 +95,8 @@
 		97C146FD1CF9000F007C117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		97C147021CF9000F007C117D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		9E6E202B74940933C2724FFA /* Pods-RunnerTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.release.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.release.xcconfig"; sourceTree = "<group>"; };
+		A04FDF3E261D4563FD654B30 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		A11B02012F00120100A11B00 /* AnvilPlatform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnvilPlatform.swift; sourceTree = "<group>"; };
 		A11B02022F00120200A11B00 /* PlatformEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformEvent.swift; sourceTree = "<group>"; };
 		A11B02032F00120300A11B00 /* LanAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanAdapter.swift; sourceTree = "<group>"; };
@@ -76,14 +104,24 @@
 		A11B02052F00120500A11B00 /* AudioAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioAdapter.swift; sourceTree = "<group>"; };
 		A11B02062F00120600A11B00 /* LifecycleAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LifecycleAdapter.swift; sourceTree = "<group>"; };
 		A11B02072F00120700A11B00 /* AnvilKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnvilKeyStore.swift; sourceTree = "<group>"; };
-		9E6E202B74940933C2724FFA /* Pods-RunnerTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.release.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.release.xcconfig"; sourceTree = "<group>"; };
-		A04FDF3E261D4563FD654B30 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		A2C6AB06E9514948A9B07A02 /* Pods-RunnerTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.debug.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.debug.xcconfig"; sourceTree = "<group>"; };
 		A92F71AE078527FDDA5D66C3 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
+		BE161F0B7A9F87F5DE97145A /* AnvilIsland.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = AnvilIsland.xcconfig; sourceTree = "<group>"; };
+		CD45A6F0FD18EF943BD97E9F /* AnvilIsland.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AnvilIsland.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		D483656DFF3A19F7B46A0E1B /* AnvilIsland.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnvilIsland.swift; sourceTree = "<group>"; };
+		E26611DE1C9A602BEAF75EBC /* SystemCalls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SystemCalls.swift; sourceTree = "<group>"; };
+		EF869DB7030B134E0B6AE4A3 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F91C437D0E333D7E44B234E0 /* Pods_Runner.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Runner.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		367B2F7E013575F557632956 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EB1CF9000F007C117D /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -103,6 +141,18 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		12EEB5E906C08AF51D349B5B /* AnvilIsland */ = {
+			isa = PBXGroup;
+			children = (
+				4A76AC624FBA669D7E95EE4F /* AnvilActivity.swift */,
+				D483656DFF3A19F7B46A0E1B /* AnvilIsland.swift */,
+				EF869DB7030B134E0B6AE4A3 /* Info.plist */,
+				BE161F0B7A9F87F5DE97145A /* AnvilIsland.xcconfig */,
+			);
+			name = AnvilIsland;
+			path = AnvilIsland;
+			sourceTree = "<group>";
+		};
 		331C8082294A63A400263BE5 /* RunnerTests */ = {
 			isa = PBXGroup;
 			children = (
@@ -131,6 +181,7 @@
 				331C8082294A63A400263BE5 /* RunnerTests */,
 				FAD7FDD4A721C23936112A51 /* Pods */,
 				D2CCA698E9FF2A8A8C8A3581 /* Frameworks */,
+				12EEB5E906C08AF51D349B5B /* AnvilIsland */,
 			);
 			sourceTree = "<group>";
 		};
@@ -139,6 +190,7 @@
 			children = (
 				97C146EE1CF9000F007C117D /* Runner.app */,
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
+				CD45A6F0FD18EF943BD97E9F /* AnvilIsland.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -162,6 +214,8 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
+				47FA8350BD8F52281B162291 /* AnvilAlerts.swift */,
+				E26611DE1C9A602BEAF75EBC /* SystemCalls.swift */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -210,6 +264,23 @@
 			productReference = 331C8081294A63A400263BE5 /* RunnerTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		8267FE2E31C598BD3FB87B27 /* AnvilIsland */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B1F39706C21E0ABEACA0E3FA /* Build configuration list for PBXNativeTarget "AnvilIsland" */;
+			buildPhases = (
+				2144FCA2FF3D2B28243648A9 /* Sources */,
+				367B2F7E013575F557632956 /* Frameworks */,
+				52496A673943DF8592FBB094 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AnvilIsland;
+			productName = AnvilIsland;
+			productReference = CD45A6F0FD18EF943BD97E9F /* AnvilIsland.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		97C146ED1CF9000F007C117D /* Runner */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
@@ -221,12 +292,14 @@
 				97C146EB1CF9000F007C117D /* Frameworks */,
 				97C146EC1CF9000F007C117D /* Resources */,
 				9705A1C41CF9048500538489 /* Embed Frameworks */,
+				33BA8AB80176D44983421BFE /* Embed Foundation Extensions */,
 				3B06AD1E1E4923F5004D2608 /* Thin Binary */,
 				3EB3D3160B482986927D5CD5 /* [CP] Copy Pods Resources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				595BA1A99118B6835287F069 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			productName = Runner;
@@ -268,12 +341,20 @@
 			targets = (
 				97C146ED1CF9000F007C117D /* Runner */,
 				331C8080294A63A400263BE5 /* RunnerTests */,
+				8267FE2E31C598BD3FB87B27 /* AnvilIsland */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		331C807F294A63A400263BE5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		52496A673943DF8592FBB094 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -352,8 +433,8 @@
 			);
 			name = "Build Anvil Rust Core";
 			outputPaths = (
-				"$(PROJECT_DIR)/../../../target/aarch64-apple-ios/debug/libanvil_ffi.a",
-				"$(PROJECT_DIR)/../../../target/aarch64-apple-ios/release/libanvil_ffi.a",
+				"$(PROJECT_DIR)/../../../target/$(ANVIL_RUST_TARGET)/debug/libanvil_ffi.a",
+				"$(PROJECT_DIR)/../../../target/$(ANVIL_RUST_TARGET)/release/libanvil_ffi.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -406,6 +487,15 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		2144FCA2FF3D2B28243648A9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				30FAF2EF247B43A1055FDE2C /* AnvilActivity.swift in Sources */,
+				AFABF222E304EF2AFB2A0406 /* AnvilIsland.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		331C807D294A63A400263BE5 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -428,6 +518,9 @@
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
+				CDEBE12685275FAEBDD3A229 /* AnvilAlerts.swift in Sources */,
+				94E12F18D43F7695113F37A8 /* AnvilActivity.swift in Sources */,
+				25512B7A7E2E162D160B451F /* SystemCalls.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -438,6 +531,12 @@
 			isa = PBXTargetDependency;
 			target = 97C146ED1CF9000F007C117D /* Runner */;
 			targetProxy = 331C8085294A63A400263BE5 /* PBXContainerItemProxy */;
+		};
+		595BA1A99118B6835287F069 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = AnvilIsland;
+			target = 8267FE2E31C598BD3FB87B27 /* AnvilIsland */;
+			targetProxy = 0E3C058BD90EC630462147FD /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -582,6 +681,52 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Runner.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Runner";
+			};
+			name = Profile;
+		};
+		39D90C59416606FC64ACC22F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BE161F0B7A9F87F5DE97145A /* AnvilIsland.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 78UBW68HW7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AnvilIsland/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.adeleke.anvil.mobile.island;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		89ECD2906224D96307A4DC69 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BE161F0B7A9F87F5DE97145A /* AnvilIsland.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 78UBW68HW7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AnvilIsland/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.adeleke.anvil.mobile.island;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Profile;
 		};
@@ -741,6 +886,29 @@
 			};
 			name = Release;
 		};
+		C0B6E8F4D00C3BD3DF896038 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BE161F0B7A9F87F5DE97145A /* AnvilIsland.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 78UBW68HW7;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AnvilIsland/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.adeleke.anvil.mobile.island;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -770,6 +938,16 @@
 				97C147061CF9000F007C117D /* Debug */,
 				97C147071CF9000F007C117D /* Release */,
 				249021D4217E4FDB00AE95B9 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B1F39706C21E0ABEACA0E3FA /* Build configuration list for PBXNativeTarget "AnvilIsland" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0B6E8F4D00C3BD3DF896038 /* Release */,
+				39D90C59416606FC64ACC22F /* Debug */,
+				89ECD2906224D96307A4DC69 /* Profile */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

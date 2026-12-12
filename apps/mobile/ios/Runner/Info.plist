@@ -26,14 +26,16 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Anvil discovers and connects to nearby people on your local network.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_anvil._udp</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Anvil discovers and connects to nearby people on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Anvil uses the microphone for nearby encrypted voice conversations.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -57,6 +59,11 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>voip</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

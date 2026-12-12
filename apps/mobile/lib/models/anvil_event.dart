@@ -86,6 +86,11 @@ enum PeerTrust {
   /// Presented a different key for a name we already trusted. The warning case.
   changed;
 
+  static PeerTrust parse(String? name) => PeerTrust.values.firstWhere(
+        (trust) => trust.name == name,
+        orElse: () => PeerTrust.unverified,
+      );
+
   bool get needsWarning => this == changed;
 }
 
@@ -322,6 +327,13 @@ class ConversationRef {
 
   /// Stable map key.
   String get key => peerId != null ? 'peer:$peerId' : 'room:$roomId';
+
+  /// The inverse of [key].
+  static ConversationRef? fromKey(String key) => switch (key.split(':')) {
+        ['peer', final id] when id.isNotEmpty => ConversationRef.direct(id),
+        ['room', final id] when id.isNotEmpty => ConversationRef.room(id),
+        _ => null,
+      };
 
   static ConversationRef? fromJson(Map<String, dynamic>? json) {
     if (json == null) return null;

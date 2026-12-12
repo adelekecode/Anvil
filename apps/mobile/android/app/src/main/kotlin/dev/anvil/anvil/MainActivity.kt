@@ -1,19 +1,27 @@
 package dev.anvil.anvil
 
+import android.content.Intent
+import dev.anvil.AnvilAlerts
 import dev.anvil.AnvilPlatform
+import dev.anvil.PermissionQueue
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
 
+    private val permissionQueue = PermissionQueue(this)
     private var anvilPlatform: AnvilPlatform? = null
+    private var alerts: AnvilAlerts? = null
     private var channel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        val platform = AnvilPlatform(this)
+        alerts = AnvilAlerts(this, permissionQueue).apply {
+            connect(flutterEngine.dartExecutor.binaryMessenger)
+        }
+        val platform = AnvilPlatform(this, permissionQueue)
         anvilPlatform = platform
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).apply {
             setMethodCallHandler { call, result ->
@@ -43,6 +51,8 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         channel?.setMethodCallHandler(null)
         channel = null
+        alerts?.disconnect()
+        alerts = null
         anvilPlatform?.detach()
         anvilPlatform = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -51,11 +61,23 @@ class MainActivity : FlutterActivity() {
     override fun onStart() {
         super.onStart()
         anvilPlatform?.onForeground()
+        alerts?.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        alerts?.onResume()
     }
 
     override fun onStop() {
         anvilPlatform?.onBackground()
+        alerts?.onStop()
         super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        alerts?.onIntent(intent)
     }
 
     override fun onRequestPermissionsResult(
@@ -64,6 +86,7 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        permissionQueue.onResult(requestCode)
         anvilPlatform?.onRequestPermissionsResult(requestCode, grantResults)
     }
 

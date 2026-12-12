@@ -1,0 +1,3 @@
+// Flutter's version numbers, which iOS requires to match the app's. None of the
+// app's own settings: the extension links neither Flutter nor the Rust core.
+#include "../Flutter/Generated.xcconfig"

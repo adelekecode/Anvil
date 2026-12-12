@@ -1,3 +1,8 @@
 #include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"
 #include "Generated.xcconfig"
-OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/../../../target/aarch64-apple-ios/debug/libanvil_ffi.a"
+// Read by build_rust.sh as well as the linker, so both always agree.
+ANVIL_RUST_TARGET = aarch64-apple-ios
+ANVIL_RUST_TARGET[sdk=iphonesimulator*] = aarch64-apple-ios-sim
+// Rust is built for Apple silicon simulators only.
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = i386 x86_64
+OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/../../../target/$(ANVIL_RUST_TARGET)/debug/libanvil_ffi.a"
