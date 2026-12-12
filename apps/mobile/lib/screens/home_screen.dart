@@ -1,14 +1,15 @@
 // The home surface.
 //
-// One screen, three sections: who you are, who is nearby, and rooms. No tabs —
+// One screen: who you are, who is nearby, who you know, and rooms. No tabs —
 // the whole product fits on one page at this stage, and splitting it would make
 // people navigate to find out whether anyone is around, which is the single
 // question they open the app to answer.
 //
 // ```text
-//   YOU      Femi · 7A:42:19:BC · discoverable
-//   NEARBY   Daniel 4ms · Sarah 8ms · Michael 12ms
-//   ROOMS    [ Create room ]  [ ANV-____-____  Join ]
+//   Femi          discoverable · 7A:42:19:BC
+//   NEARBY        Daniel 4ms · Sarah 8ms · Michael 12ms
+//   CONNECTIONS   Daniel, nearby now · Aisha, last talked yesterday
+//   ROOMS         [ Create room ]  [ ANV-____-____  Join ]
 // ```
 //
 // Note what the Nearby list does not show: which transport carries each peer,
@@ -21,9 +22,10 @@ import 'package:flutter/material.dart';
 import '../models/anvil_event.dart';
 import '../state/anvil_controller.dart';
 import '../widgets/error_banner.dart';
-import '../widgets/identity_card.dart';
+import '../widgets/home_header.dart';
 import '../widgets/peer_tile.dart';
 import '../widgets/trust_warning_sheet.dart';
+import 'connections_screen.dart';
 import 'diagnostics_screen.dart';
 import 'peer_screen.dart';
 import 'room_screen.dart';
@@ -38,6 +40,9 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  /// Enough to be useful without pushing rooms off the screen.
+  static const _contactsShown = 3;
+
   final _joinCode = TextEditingController();
   bool _warningShown = false;
 
@@ -82,33 +87,19 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     final peers = controller.peers;
+    final contacts = controller.contacts;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Anvil'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.insights_outlined),
-            tooltip: 'Diagnostics',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => DiagnosticsScreen(controller: controller),
-              ),
-            ),
-          ),
-        ],
+      appBar: HomeHeader(
+        profile: controller.profile,
+        state: controller.state,
+        onRename: () => _showRename(context),
+        onDiagnostics: () => _open(DiagnosticsScreen(controller: controller)),
       ),
       body: ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
           ErrorBanner(controller: controller),
-
-          if (controller.profile != null)
-            IdentityCard(
-              profile: controller.profile!,
-              discovering: controller.state == AnvilState.discovering,
-              onRename: () => _showRename(context),
-            ),
 
           _SectionHeader(
             title: 'Nearby',
@@ -124,9 +115,28 @@ class _HomeScreenState extends State<HomeScreen> {
             for (final peer in peers)
               PeerTile(
                 peer: peer,
-                onTap: () => _openPeer(context, peer),
+                onTap: () => _open(PeerScreen(
+                  controller: controller,
+                  fingerprint: peer.fingerprint,
+                )),
                 onCall: peer.peerId == null ? null : () => controller.call(peer.peerId!),
               ),
+
+          _SectionHeader(
+            title: 'Connections',
+            trailing: contacts.isEmpty ? null : '${contacts.length}',
+            action: contacts.length > _contactsShown
+                ? _SectionAction(
+                    'See all',
+                    () => _open(ConnectionsScreen(controller: controller)),
+                  )
+                : null,
+          ),
+          if (contacts.isEmpty)
+            const _NoConnections()
+          else
+            for (final contact in contacts.take(_contactsShown))
+              contactTile(context, controller, contact),
 
           const SizedBox(height: 8),
           const _SectionHeader(title: 'Rooms'),
@@ -140,49 +150,65 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _openPeer(BuildContext context, DiscoveredPeer peer) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => PeerScreen(
-          controller: widget.controller,
-          fingerprint: peer.fingerprint,
-        ),
-      ),
-    );
+  void _open(Widget screen) {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
   }
 
   Future<void> _showRename(BuildContext context) async {
-    final controller = TextEditingController(
-      text: widget.controller.profile?.displayName ?? '',
-    );
-
     final name = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Display name'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 48,
-          decoration: const InputDecoration(counterText: ''),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
+      builder: (_) =>
+          _RenameDialog(name: widget.controller.profile?.displayName ?? ''),
     );
 
-    controller.dispose();
     if (name != null && name.isNotEmpty) {
       widget.controller.renameProfile(name);
     }
+  }
+}
+
+/// Owns its text field, which has to outlive the answer: the dialog is still
+/// on screen, fading out, after it has returned one.
+class _RenameDialog extends StatefulWidget {
+  const _RenameDialog({required this.name});
+
+  final String name;
+
+  @override
+  State<_RenameDialog> createState() => _RenameDialogState();
+}
+
+class _RenameDialogState extends State<_RenameDialog> {
+  late final _name = TextEditingController(text: widget.name);
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _save() => Navigator.of(context).pop(_name.text.trim());
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Display name'),
+      content: TextField(
+        controller: _name,
+        autofocus: true,
+        maxLength: 48,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _save(),
+        decoration: const InputDecoration(counterText: ''),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Save')),
+      ],
+    );
   }
 }
 
@@ -258,6 +284,24 @@ class _NobodyNearby extends StatelessWidget {
                 ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _NoConnections extends StatelessWidget {
+  const _NoConnections();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Text(
+        'People you call, message or share a room with will be listed here.',
+        style: theme.textTheme.bodySmall
+            ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
       ),
     );
   }

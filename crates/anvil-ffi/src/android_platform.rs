@@ -191,30 +191,42 @@ impl AudioAdapter for AndroidPlatform {
     }
 }
 
-impl KeyStoreAdapter for AndroidPlatform {
-    fn load_identity(&self) -> Result<Option<Vec<u8>>> {
+impl AndroidPlatform {
+    fn load(&self, method: &str) -> Result<Option<Vec<u8>>> {
         let mut env = self.env()?;
-        let result = env.call_method(self.object.as_obj(), "loadIdentity", "()[B", &[]);
-        let value = finish(&mut env, "loadIdentity", result)?.l().map_err(adapter_error)?;
+        let result = env.call_method(self.object.as_obj(), method, "()[B", &[]);
+        let value = finish(&mut env, method, result)?.l().map_err(adapter_error)?;
         if value.is_null() {
             return Ok(None);
         }
         let array = JByteArray::from(value);
         env.convert_byte_array(array).map(Some).map_err(adapter_error)
     }
-    fn store_identity(&self, bytes: &[u8]) -> Result<()> {
+
+    fn store(&self, method: &str, bytes: &[u8]) -> Result<()> {
         let (mut env, array) = self.bytes(bytes)?;
         let object = JObject::from(array);
-        let result = env.call_method(
-            self.object.as_obj(),
-            "storeIdentity",
-            "([B)V",
-            &[JValue::Object(&object)],
-        );
-        finish(&mut env, "storeIdentity", result).map(|_| ())
+        let result =
+            env.call_method(self.object.as_obj(), method, "([B)V", &[JValue::Object(&object)]);
+        finish(&mut env, method, result).map(|_| ())
+    }
+}
+
+impl KeyStoreAdapter for AndroidPlatform {
+    fn load_identity(&self) -> Result<Option<Vec<u8>>> {
+        self.load("loadIdentity")
+    }
+    fn store_identity(&self, bytes: &[u8]) -> Result<()> {
+        self.store("storeIdentity", bytes)
     }
     fn clear_identity(&self) -> Result<()> {
         self.call_void("clearIdentity", "()V", &[])
+    }
+    fn load_contacts(&self) -> Result<Option<Vec<u8>>> {
+        self.load("loadContacts")
+    }
+    fn store_contacts(&self, bytes: &[u8]) -> Result<()> {
+        self.store("storeContacts", bytes)
     }
 }
 

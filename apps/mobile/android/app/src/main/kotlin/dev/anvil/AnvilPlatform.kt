@@ -170,6 +170,8 @@ class AnvilPlatform(
     fun loadIdentity(): ByteArray? = KeyStore.loadIdentity(context)
     fun storeIdentity(bytes: ByteArray) = KeyStore.storeIdentity(context, bytes)
     fun clearIdentity() = KeyStore.clearIdentity(context)
+    fun loadContacts(): ByteArray? = KeyStore.loadContacts(context)
+    fun storeContacts(bytes: ByteArray) = KeyStore.storeContacts(context, bytes)
 
     fun requestPermission(capability: String) {
         val permission = when (capability) {

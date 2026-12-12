@@ -13,7 +13,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Identity key storage (§82).
+ * Identity key storage (§82), and the contacts that go with it.
  *
  * The device identity key should live in the Android Keystore, ideally
  * hardware-backed (StrongBox where present, TEE otherwise), and ideally be
@@ -35,11 +35,20 @@ object KeyStore {
             (context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) ||
                 context.packageManager.hasSystemFeature("android.hardware.hardware_keystore"))
 
-    fun loadIdentity(context: Context): ByteArray? {
-        val encoded = preferences(context).getString(PREF_VALUE, null) ?: return null
+    fun loadIdentity(context: Context): ByteArray? = load(context, PREF_VALUE)
+
+    fun storeIdentity(context: Context, bytes: ByteArray) = store(context, PREF_VALUE, bytes)
+
+    /** Who this device has talked to. As private as the key. */
+    fun loadContacts(context: Context): ByteArray? = load(context, PREF_CONTACTS)
+
+    fun storeContacts(context: Context, bytes: ByteArray) = store(context, PREF_CONTACTS, bytes)
+
+    private fun load(context: Context, name: String): ByteArray? {
+        val encoded = preferences(context).getString(name, null) ?: return null
         val stored = Base64.decode(encoded, Base64.NO_WRAP)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return stored
-        require(stored.size > IV_BYTES) { "stored Anvil identity is truncated" }
+        require(stored.size > IV_BYTES) { "stored Anvil $name is truncated" }
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(
             Cipher.DECRYPT_MODE,
@@ -49,7 +58,7 @@ object KeyStore {
         return cipher.doFinal(stored, IV_BYTES, stored.size - IV_BYTES)
     }
 
-    fun storeIdentity(context: Context, bytes: ByteArray) {
+    private fun store(context: Context, name: String, bytes: ByteArray) {
         val stored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateWrappingKey())
@@ -61,12 +70,13 @@ object KeyStore {
             bytes.copyOf()
         }
         preferences(context).edit()
-            .putString(PREF_VALUE, Base64.encodeToString(stored, Base64.NO_WRAP))
+            .putString(name, Base64.encodeToString(stored, Base64.NO_WRAP))
             .apply()
     }
 
     fun clearIdentity(context: Context) {
-        preferences(context).edit().remove(PREF_VALUE).apply()
+        // Contacts are sealed with the same key, so they cannot outlive it.
+        preferences(context).edit().remove(PREF_VALUE).remove(PREF_CONTACTS).apply()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             javaKeyStore().deleteEntry(KEY_ALIAS)
         }
@@ -100,6 +110,7 @@ object KeyStore {
     private const val KEY_ALIAS = "dev.anvil.identity.wrap.v1"
     private const val PREFERENCES = "dev.anvil.identity"
     private const val PREF_VALUE = "ciphertext"
+    private const val PREF_CONTACTS = "contacts"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128

@@ -267,6 +267,18 @@ pub trait KeyStoreAdapter: Send + Sync + core::fmt::Debug {
     /// Destroy the stored identity. Irreversible — the device becomes a new
     /// [`crate::PeerId`] to everyone who has met it.
     fn clear_identity(&self) -> Result<()>;
+
+    /// Load what [`Self::store_contacts`] last saved, or `None` if nothing.
+    ///
+    /// Optional: on a platform without it, contacts last until the app closes.
+    fn load_contacts(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Persist who this device has talked to. Private, and never synced.
+    fn store_contacts(&self, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Everything the core needs from a device.

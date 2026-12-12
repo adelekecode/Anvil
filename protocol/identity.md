@@ -189,10 +189,16 @@ Everything durable lives on the device:
 ```
   profile          display name, peer id, created at
   identity keys    private key in Keychain / Android Keystore
-  known peers      keys, names, first and last seen, trust state
+  contacts         keys, names, last contact, trust state
   chat history     local record of what was said
   preferences
 ```
+
+Contacts are the people this device has called, messaged, verified or shared a
+room with. Devices introduce themselves to everyone in range, and those
+passers-by are forgotten when the app closes: recording them would keep a log of
+who was nearby, and would raise an identity warning for every second stranger
+called "Daniel".
 
 The identity **must not sync or restore** — `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 on iOS, device-bound on Android. A restored identity means two phones claiming to

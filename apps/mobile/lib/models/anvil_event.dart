@@ -94,6 +94,48 @@ enum PeerTrust {
   bool get needsWarning => this == changed;
 }
 
+/// Someone this device has called, messaged, verified or shared a room with.
+///
+/// Remembered across restarts, on this device only.
+class Contact {
+  const Contact({
+    required this.peerId,
+    required this.fingerprint,
+    required this.displayName,
+    required this.trust,
+    required this.lastContact,
+  });
+
+  final String peerId;
+
+  /// Matches [DiscoveredPeer.fingerprint] when they are nearby.
+  final String fingerprint;
+  final String displayName;
+  final PeerTrust trust;
+  final DateTime lastContact;
+
+  factory Contact.fromJson(Map<String, dynamic> json) => Contact(
+        peerId: json['peerId'] as String? ?? '',
+        fingerprint: json['fingerprint'] as String? ?? '',
+        displayName: json['displayName'] as String? ?? 'Unknown',
+        trust: PeerTrust.parse(json['trust'] as String?),
+        lastContact: DateTime.fromMillisecondsSinceEpoch(
+            (json['lastContact'] as int? ?? 0) * 1000),
+      );
+
+  /// For the screens that show a person, whether or not they are in range.
+  DiscoveredPeer toPeer() => DiscoveredPeer(
+        fingerprint: fingerprint,
+        displayName: displayName,
+        confirmed: true,
+        hostingRoom: false,
+        transports: const [],
+        peerId: peerId,
+        trust: trust,
+        known: true,
+      );
+}
+
 /// A peer visible nearby.
 class DiscoveredPeer {
   const DiscoveredPeer({
@@ -159,6 +201,7 @@ class DiscoveredPeer {
     bool? known,
     bool? confirmed,
     String? displayName,
+    bool forgetTrust = false,
   }) =>
       DiscoveredPeer(
         fingerprint: fingerprint,
@@ -168,7 +211,7 @@ class DiscoveredPeer {
         transports: transports,
         peerId: peerId ?? this.peerId,
         rttMs: rttMs ?? this.rttMs,
-        trust: trust ?? this.trust,
+        trust: forgetTrust ? null : trust ?? this.trust,
         known: known ?? this.known,
       );
 }
@@ -448,6 +491,10 @@ sealed class AnvilEvent {
         ),
       'peerDiscovered' => PeerDiscovered(DiscoveredPeer.fromJson(json)),
       'peerLost' => PeerLost(json['peerId'] as String? ?? ''),
+      'contactsChanged' => ContactsChanged([
+          for (final contact in json['contacts'] as List? ?? const [])
+            Contact.fromJson(contact as Map<String, dynamic>),
+        ]),
       'incomingCall' => IncomingCall(
           peerId: json['peerId'] as String? ?? '',
           displayName: json['displayName'] as String? ?? '',
@@ -561,6 +608,12 @@ class PeerDiscovered extends AnvilEvent {
 class PeerLost extends AnvilEvent {
   const PeerLost(this.peerId);
   final String peerId;
+}
+
+/// The whole list, most recent first.
+class ContactsChanged extends AnvilEvent {
+  const ContactsChanged(this.contacts);
+  final List<Contact> contacts;
 }
 
 class IncomingCall extends AnvilEvent {

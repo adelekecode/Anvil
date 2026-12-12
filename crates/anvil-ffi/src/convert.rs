@@ -10,8 +10,8 @@
 //! reads them by hand.
 
 use anvil_core::chat::Conversation;
-use anvil_core::discovery::{Advertisement, PeerAdvertisement};
-use anvil_core::identity::parse_peer_id;
+use anvil_core::discovery::{Advertisement, PeerAdvertisement, FINGERPRINT_LEN};
+use anvil_core::identity::{parse_peer_id, KnownPeer, TrustState};
 use anvil_core::peer::{CallEnded, CallState};
 use anvil_core::transport::{Endpoint, PathKind};
 use anvil_core::{
@@ -60,6 +60,10 @@ pub fn command_from_json(text: &str) -> Option<Command> {
         "acceptIdentityChange" => Command::AcceptIdentityChange {
             peer_id: parse_peer_id(value.get("peerId")?.as_str()?)?,
         },
+
+        "forgetContact" => {
+            Command::ForgetContact { peer_id: parse_peer_id(value.get("peerId")?.as_str()?)? }
+        }
 
         // --- calls ------------------------------------------------------
         "callPeer" => Command::CallPeer { peer_id: parse_peer_id(value.get("peerId")?.as_str()?)? },
@@ -224,7 +228,11 @@ pub fn event_to_json(event: &Event) -> String {
         }),
         Event::PeerLost { peer_id } => json!({
             "type": "peerLost",
-            "peerId": peer_id.short(),
+            "peerId": anvil_core::identity::peer_id_string(*peer_id),
+        }),
+        Event::ContactsChanged { contacts } => json!({
+            "type": "contactsChanged",
+            "contacts": contacts.iter().map(contact_json).collect::<Vec<_>>(),
         }),
         Event::ProfileReady { profile } => json!({
             "type": "profileReady",
@@ -479,6 +487,21 @@ fn state_name(state: AppState) -> &'static str {
         AppState::Leaving => "leaving",
         AppState::Error => "error",
     }
+}
+
+fn contact_json(contact: &KnownPeer) -> Value {
+    json!({
+        "peerId": anvil_core::identity::peer_id_string(contact.peer_id),
+        // The key nearby peers are listed under, so the two can be matched.
+        "fingerprint": hex(&contact.peer_id.0[..FINGERPRINT_LEN]),
+        "displayName": contact.display_name,
+        "trust": match contact.trust {
+            TrustState::Unverified => "unverified",
+            TrustState::Verified => "verified",
+            TrustState::Changed => "changed",
+        },
+        "lastContact": contact.last_contact.unwrap_or_default().0,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {

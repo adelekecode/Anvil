@@ -114,6 +114,10 @@ class AnvilApi {
   void acceptIdentityChange(String peerId) =>
       _send({'type': 'acceptIdentityChange', 'peerId': peerId});
 
+  /// Remove someone from the list of people this device has talked to.
+  void forgetContact(String peerId) =>
+      _send({'type': 'forgetContact', 'peerId': peerId});
+
   // --- calls ------------------------------------------------------------
 
   /// Call a peer. Two people need no relay.

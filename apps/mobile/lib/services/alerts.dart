@@ -156,7 +156,7 @@ class Alerts {
       HapticFeedback.lightImpact();
       return;
     }
-    final sender = _controller.peerById(message.from)?.displayName ?? 'Someone nearby';
+    final sender = _controller.nameOf(message.from) ?? 'Someone nearby';
     _send('message', {
       'id': message.id,
       'key': conversation.key,
@@ -207,7 +207,7 @@ class Alerts {
     // open, and the home screen is the honest answer.
     if (_controller.messages(conversation).isEmpty) return;
     final title = conversation.isDirect
-        ? _controller.peerById(conversation.peerId!)?.displayName ?? 'Unknown'
+        ? _controller.nameOf(conversation.peerId!) ?? 'Unknown'
         : 'Room ${_controller.room?.shortId ?? ''}'.trim();
     onOpenConversation(conversation, title);
   }

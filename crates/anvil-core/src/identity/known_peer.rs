@@ -34,10 +34,20 @@
 
 use std::collections::HashMap;
 
-use crate::time::Monotonic;
+use crate::time::{Monotonic, WallClock};
 use crate::PeerId;
 
-use super::Fingerprint;
+use super::{Fingerprint, PublicIdentity};
+
+/// First byte of the stored form, so it can change later.
+const STORED_VERSION: u8 = 1;
+
+/// Most contacts worth keeping. Platform keystores are not databases.
+const MOST_CONTACTS: usize = 500;
+
+/// Contact within this long of the last is the same conversation, and not
+/// worth another write to storage.
+const SAME_CONVERSATION_SECS: u64 = 60;
 
 /// How much a user has confirmed about a peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +95,12 @@ pub struct KnownPeer {
     /// [`TrustState::Changed`], so the UI can show what changed rather than
     /// just that something did.
     pub previous_fingerprint: Option<Fingerprint>,
+    /// When we last talked, if we ever have.
+    ///
+    /// This is what separates a contact from a passer-by. Devices introduce
+    /// themselves to everyone in range, so only people with a value here are
+    /// shown as connections or remembered across restarts.
+    pub last_contact: Option<WallClock>,
 }
 
 impl KnownPeer {
@@ -196,6 +212,7 @@ impl KnownPeers {
                 last_seen: now,
                 trust,
                 previous_fingerprint,
+                last_contact: None,
             },
         );
 
@@ -227,6 +244,89 @@ impl KnownPeers {
         };
         known.trust = TrustState::Unverified;
         known.previous_fingerprint = None;
+        true
+    }
+
+    /// Note that we talked to someone: a call, a message, a shared room.
+    ///
+    /// Returns whether that is news worth saving.
+    pub fn contacted(&mut self, peer_id: PeerId, at: WallClock) -> bool {
+        let Some(known) = self.peers.get_mut(&peer_id) else {
+            return false;
+        };
+        if known.last_contact.is_some_and(|last| last.0.abs_diff(at.0) < SAME_CONVERSATION_SECS) {
+            return false;
+        }
+        known.last_contact = Some(at);
+        true
+    }
+
+    /// Whether we have talked to this peer.
+    #[must_use]
+    pub fn is_contact(&self, peer_id: PeerId) -> bool {
+        self.get(peer_id).is_some_and(|known| known.last_contact.is_some())
+    }
+
+    /// Everyone we have talked to, most recent first.
+    #[must_use]
+    pub fn contacts(&self) -> Vec<&KnownPeer> {
+        let mut contacts: Vec<&KnownPeer> =
+            self.peers.values().filter(|known| known.last_contact.is_some()).collect();
+        contacts
+            .sort_by(|a, b| b.last_contact.cmp(&a.last_contact).then(a.peer_id.cmp(&b.peer_id)));
+        contacts
+    }
+
+    /// Drop someone from the contacts, along with any trust placed in them.
+    ///
+    /// They stay recognised until the app restarts, because they may be
+    /// connected right now.
+    pub fn forget_contact(&mut self, peer_id: PeerId) -> bool {
+        let Some(known) = self.peers.get_mut(&peer_id) else {
+            return false;
+        };
+        known.trust = TrustState::Unverified;
+        known.previous_fingerprint = None;
+        known.last_contact.take().is_some()
+    }
+
+    /// The contacts as bytes to store on this device.
+    ///
+    /// ```text
+    ///   version u8, then for each contact:
+    ///   public key [32] · trust u8 · last contact u64 · name length u16 · name
+    /// ```
+    #[must_use]
+    pub fn encode_contacts(&self) -> Vec<u8> {
+        let mut out = vec![STORED_VERSION];
+        for contact in self.contacts().into_iter().take(MOST_CONTACTS) {
+            let name = contact.display_name.as_bytes();
+            let Ok(length) = u16::try_from(name.len()) else { continue };
+            out.extend_from_slice(&contact.public_key);
+            out.push(match contact.trust {
+                TrustState::Unverified => 0,
+                TrustState::Verified => 1,
+                TrustState::Changed => 2,
+            });
+            out.extend_from_slice(&contact.last_contact.unwrap_or_default().0.to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
+            out.extend_from_slice(name);
+        }
+        out
+    }
+
+    /// Add back contacts from [`Self::encode_contacts`]. Anyone already met
+    /// since launch is left alone.
+    ///
+    /// All or nothing: returns false, changing nothing, if the bytes make no
+    /// sense.
+    pub fn restore_contacts(&mut self, stored: &[u8]) -> bool {
+        let Some(contacts) = decode_contacts(stored) else {
+            return false;
+        };
+        for contact in contacts {
+            self.peers.entry(contact.peer_id).or_insert(contact);
+        }
         true
     }
 
@@ -268,9 +368,130 @@ impl KnownPeers {
     }
 }
 
+fn decode_contacts(stored: &[u8]) -> Option<Vec<KnownPeer>> {
+    fn take<'a>(rest: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+        let (taken, left) = rest.split_at_checked(length)?;
+        *rest = left;
+        Some(taken)
+    }
+
+    let (&version, mut rest) = stored.split_first()?;
+    if version != STORED_VERSION {
+        return None;
+    }
+    let mut contacts = Vec::new();
+    while !rest.is_empty() {
+        let public_key: [u8; 32] = take(&mut rest, 32)?.try_into().ok()?;
+        let trust = match take(&mut rest, 1)? {
+            [0] => TrustState::Unverified,
+            [1] => TrustState::Verified,
+            [2] => TrustState::Changed,
+            _ => return None,
+        };
+        let last_contact = u64::from_be_bytes(take(&mut rest, 8)?.try_into().ok()?);
+        let length = u16::from_be_bytes(take(&mut rest, 2)?.try_into().ok()?);
+        let name = std::str::from_utf8(take(&mut rest, length.into())?).ok()?;
+        contacts.push(KnownPeer {
+            peer_id: PublicIdentity::new(public_key).peer_id(),
+            public_key,
+            display_name: name.to_owned(),
+            first_seen: Monotonic::ZERO,
+            last_seen: Monotonic::ZERO,
+            trust,
+            previous_fingerprint: None,
+            last_contact: Some(WallClock(last_contact)),
+        });
+    }
+    Some(contacts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Meet someone whose peer id really is the one their key implies.
+    fn meet(known: &mut KnownPeers, key: u8, name: &str) -> PeerId {
+        let public_key = [key; 32];
+        let peer_id = PublicIdentity::new(public_key).peer_id();
+        known.observe(peer_id, public_key, name, Monotonic(1));
+        peer_id
+    }
+
+    #[test]
+    fn contacts_survive_a_restart_and_passers_by_do_not() {
+        let mut known = KnownPeers::new();
+        let alice = meet(&mut known, 1, "Alice");
+        let bob = meet(&mut known, 2, "Bob 🧗");
+        let stranger = meet(&mut known, 3, "Stranger");
+        known.contacted(alice, WallClock(1_000));
+        known.contacted(bob, WallClock(2_000));
+        known.mark_verified(bob);
+
+        let mut restarted = KnownPeers::new();
+        assert!(restarted.restore_contacts(&known.encode_contacts()));
+
+        let names: Vec<_> =
+            restarted.contacts().iter().map(|contact| contact.display_name.as_str()).collect();
+        assert_eq!(names, ["Bob 🧗", "Alice"], "most recent first");
+        assert_eq!(restarted.get(bob).unwrap().trust, TrustState::Verified);
+        assert_eq!(restarted.get(alice).unwrap().trust, TrustState::Unverified);
+        assert!(!restarted.is_known(stranger));
+    }
+
+    #[test]
+    fn a_restored_contact_still_exposes_an_impostor() {
+        let mut known = KnownPeers::new();
+        let alice = meet(&mut known, 1, "Alice");
+        known.contacted(alice, WallClock(1_000));
+
+        let mut restarted = KnownPeers::new();
+        restarted.restore_contacts(&known.encode_contacts());
+        let outcome = restarted.observe(peer(9), [9; 32], "Alice", Monotonic(5));
+        assert!(matches!(outcome, TofuOutcome::IdentityChanged { .. }));
+    }
+
+    #[test]
+    fn damaged_contacts_are_refused_whole() {
+        let mut known = KnownPeers::new();
+        let alice = meet(&mut known, 1, "Alice");
+        known.contacted(alice, WallClock(1_000));
+        let stored = known.encode_contacts();
+
+        let mut restarted = KnownPeers::new();
+        // Cutting right after the version leaves a valid, empty list.
+        for cut in (0..stored.len()).filter(|cut| *cut != 1) {
+            assert!(!restarted.restore_contacts(&stored[..cut]), "accepted {cut} bytes");
+        }
+        let mut newer = stored;
+        newer[0] = STORED_VERSION + 1;
+        assert!(!restarted.restore_contacts(&newer));
+        assert!(restarted.is_empty());
+    }
+
+    #[test]
+    fn a_conversation_is_saved_once_not_once_a_message() {
+        let mut known = KnownPeers::new();
+        let alice = meet(&mut known, 1, "Alice");
+        assert!(known.contacted(alice, WallClock(9_000)));
+        assert!(!known.contacted(alice, WallClock(9_030)));
+        assert!(known.contacted(alice, WallClock(9_060)));
+        // A clock set back an hour is still news.
+        assert!(known.contacted(alice, WallClock(9_060 - 3_600)));
+    }
+
+    #[test]
+    fn a_forgotten_contact_is_not_stored_or_trusted() {
+        let mut known = KnownPeers::new();
+        let alice = meet(&mut known, 1, "Alice");
+        known.contacted(alice, WallClock(1_000));
+        known.mark_verified(alice);
+
+        assert!(known.forget_contact(alice));
+        assert!(!known.forget_contact(alice), "already forgotten");
+        assert!(known.contacts().is_empty());
+        assert_eq!(known.encode_contacts(), [STORED_VERSION]);
+        assert_eq!(known.get(alice).unwrap().trust, TrustState::Unverified);
+    }
 
     fn peer(n: u8) -> PeerId {
         let mut bytes = [0u8; 32];

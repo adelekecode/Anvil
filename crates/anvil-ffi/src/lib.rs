@@ -480,6 +480,7 @@ pub unsafe extern "C" fn anvil_attach_platform(
             || callbacks.capabilities.is_none()
             || callbacks.invoke.is_none()
             || callbacks.load_identity.is_none()
+            || callbacks.load_contacts.is_none()
             || callbacks.release.is_none()
         {
             return ANVIL_ERR_INVALID_ARG;

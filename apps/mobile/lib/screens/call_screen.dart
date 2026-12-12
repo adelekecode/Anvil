@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import '../models/anvil_event.dart';
 import '../state/anvil_controller.dart';
 import '../util/initials.dart';
+import '../widgets/call_timer.dart';
 
 class CallScreen extends StatelessWidget {
   const CallScreen({super.key, required this.controller});
@@ -31,7 +32,7 @@ class CallScreen extends StatelessWidget {
         child: Column(
           children: [
             const Spacer(flex: 2),
-            _Caller(name: name, phase: phase),
+            _Caller(name: name, phase: phase, elapsed: () => controller.callElapsed),
             const Spacer(flex: 3),
             _Controls(controller: controller, phase: phase),
             const SizedBox(height: 48),
@@ -43,10 +44,11 @@ class CallScreen extends StatelessWidget {
 }
 
 class _Caller extends StatelessWidget {
-  const _Caller({required this.name, required this.phase});
+  const _Caller({required this.name, required this.phase, required this.elapsed});
 
   final String name;
   final CallPhase phase;
+  final Duration? Function() elapsed;
 
   @override
   Widget build(BuildContext context) {
@@ -55,9 +57,10 @@ class _Caller extends StatelessWidget {
     final status = switch (phase) {
       CallPhase.outgoing => 'Calling…',
       CallPhase.incoming => 'Incoming call',
-      CallPhase.active => 'Connected',
-      CallPhase.idle => '',
+      CallPhase.active || CallPhase.idle => '',
     };
+    final statusStyle = theme.textTheme.bodyLarge
+        ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
 
     return Column(
       children: [
@@ -71,11 +74,10 @@ class _Caller extends StatelessWidget {
         const SizedBox(height: 24),
         Text(name.isEmpty ? 'Unknown' : name, style: theme.textTheme.headlineSmall),
         const SizedBox(height: 8),
-        Text(
-          status,
-          style: theme.textTheme.bodyLarge
-              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-        ),
+        if (phase == CallPhase.active)
+          CallTimer(elapsed: elapsed, style: statusStyle)
+        else
+          Text(status, style: statusStyle),
         if (phase == CallPhase.active) ...[
           const SizedBox(height: 12),
           Row(

@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 
 import '../models/anvil_event.dart';
 import '../state/anvil_controller.dart';
+import '../util/ago.dart';
 import '../util/initials.dart';
 import '../widgets/fingerprint_view.dart';
 import 'chat_screen.dart';
@@ -36,7 +37,9 @@ class PeerScreen extends StatelessWidget {
     return AnimatedBuilder(
       animation: controller,
       builder: (context, _) {
-        final peer = controller.peerByFingerprint(fingerprint);
+        final inRange = controller.peerByFingerprint(fingerprint);
+        final contact = controller.contactByFingerprint(fingerprint);
+        final peer = inRange ?? contact?.toPeer();
 
         if (peer == null) {
           return Scaffold(
@@ -50,11 +53,31 @@ class PeerScreen extends StatelessWidget {
           body: ListView(
             padding: const EdgeInsets.only(bottom: 32),
             children: [
-              _Header(peer: peer),
+              _Header(
+                peer: peer,
+                status: inRange == null
+                    ? 'Not nearby · last talked ${daysAgo(contact!.lastContact)}'
+                    : peer.rttMs == null
+                        ? 'Connected directly'
+                        : 'Connected directly · ${peer.rttMs} ms',
+              ),
               if (peer.needsWarning) _IdentityChangedBanner(peer: peer),
-              _Actions(controller: controller, peer: peer),
+              _Actions(
+                controller: controller,
+                peer: peer,
+                nearby: inRange != null,
+              ),
               const Divider(height: 32),
               _Identity(peer: peer, controller: controller),
+              if (contact != null)
+                _Forget(
+                  name: contact.displayName,
+                  onForget: () {
+                    controller.forgetContact(contact.peerId);
+                    // Out of range, there is nothing left here to show.
+                    if (inRange == null) Navigator.of(context).pop();
+                  },
+                ),
             ],
           ),
         );
@@ -64,9 +87,10 @@ class PeerScreen extends StatelessWidget {
 }
 
 class _Header extends StatelessWidget {
-  const _Header({required this.peer});
+  const _Header({required this.peer, required this.status});
 
   final DiscoveredPeer peer;
+  final String status;
 
   @override
   Widget build(BuildContext context) {
@@ -87,9 +111,7 @@ class _Header extends StatelessWidget {
           Text(peer.displayName, style: theme.textTheme.titleLarge),
           const SizedBox(height: 4),
           Text(
-            peer.rttMs == null
-                ? 'Connected directly'
-                : 'Connected directly · ${peer.rttMs} ms',
+            status,
             style: theme.textTheme.bodySmall
                 ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
@@ -100,17 +122,22 @@ class _Header extends StatelessWidget {
 }
 
 class _Actions extends StatelessWidget {
-  const _Actions({required this.controller, required this.peer});
+  const _Actions({
+    required this.controller,
+    required this.peer,
+    required this.nearby,
+  });
 
   final AnvilController controller;
   final DiscoveredPeer peer;
+  final bool nearby;
 
   @override
   Widget build(BuildContext context) {
     // Both actions need a confirmed identity: there is nobody to call or
     // message until the handshake has proved who this is.
     final peerId = peer.peerId;
-    final ready = peerId != null;
+    final ready = nearby && peerId != null;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
@@ -141,7 +168,9 @@ class _Actions extends StatelessWidget {
           if (!ready) ...[
             const SizedBox(height: 8),
             Text(
-              'Still establishing a secure session with this device.',
+              nearby
+                  ? 'Still establishing a secure session with this device.'
+                  : 'You can call or message ${peer.displayName} when they are nearby.',
               textAlign: TextAlign.center,
               style: Theme.of(context)
                   .textTheme
@@ -240,6 +269,53 @@ class _Identity extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _Forget extends StatelessWidget {
+  const _Forget({required this.name, required this.onForget});
+
+  final String name;
+  final VoidCallback onForget;
+
+  @override
+  Widget build(BuildContext context) {
+    final danger = Theme.of(context).colorScheme.error;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          style: TextButton.styleFrom(foregroundColor: danger),
+          onPressed: () async {
+            final sure = await showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: Text('Remove $name?'),
+                content: const Text(
+                  'They will be treated as someone new next time, including '
+                  'any fingerprint you checked.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(false),
+                    child: const Text('Cancel'),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(foregroundColor: danger),
+                    onPressed: () => Navigator.of(context).pop(true),
+                    child: const Text('Remove'),
+                  ),
+                ],
+              ),
+            );
+            if (sure ?? false) onForget();
+          },
+          child: const Text('Remove from connections'),
+        ),
       ),
     );
   }

@@ -166,6 +166,12 @@ impl KeyStoreAdapter for PlatformBridge {
     fn clear_identity(&self) -> Result<()> {
         self.host().map_or(Ok(()), |host| host.clear_identity())
     }
+    fn load_contacts(&self) -> Result<Option<Vec<u8>>> {
+        self.host()?.load_contacts()
+    }
+    fn store_contacts(&self, bytes: &[u8]) -> Result<()> {
+        self.host()?.store_contacts(bytes)
+    }
 }
 
 impl PlatformAdapter for PlatformBridge {

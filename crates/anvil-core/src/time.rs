@@ -11,6 +11,8 @@
 //! * [`MediaTimestamp`] — a per-stream sample counter set by the sender, used
 //!   by the receiver's jitter buffer for playback spacing. Comparable only
 //!   within one stream.
+//!
+//! [`WallClock`] exists only to label history for the user.
 
 use core::fmt;
 use core::ops::{Add, Sub};
@@ -40,6 +42,25 @@ impl Monotonic {
     #[must_use]
     pub const fn saturating_since(self, earlier: Self) -> Duration {
         Duration::from_millis(self.0.saturating_sub(earlier.0))
+    }
+}
+
+/// Seconds since the Unix epoch, as this device believes them to be.
+///
+/// Only for telling the user how long ago something was. Phones disagree about
+/// the time and get corrected, so no decision may rest on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WallClock(pub u64);
+
+impl WallClock {
+    /// What the device's clock says now.
+    #[must_use]
+    pub fn now() -> Self {
+        Self(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+        )
     }
 }
 

@@ -123,7 +123,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   String? _nameFor(String peerId) =>
-      widget.controller.peerById(peerId)?.displayName;
+      widget.controller.nameOf(peerId);
 }
 
 class _EmptyConversation extends StatelessWidget {

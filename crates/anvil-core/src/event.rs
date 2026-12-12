@@ -10,7 +10,7 @@
 
 use crate::chat::{DeliveryState, Message, MessageId};
 use crate::discovery::DiscoveredPeer;
-use crate::identity::{Fingerprint, LocalProfile};
+use crate::identity::{Fingerprint, KnownPeer, LocalProfile};
 use crate::peer::{CallEnded, CallState};
 use crate::room::{JoinCode, Participant, RoomSnapshot};
 use crate::transport::PathKind;
@@ -92,6 +92,15 @@ pub enum Event {
     ProfileReady {
         /// This device's identity.
         profile: LocalProfile,
+    },
+
+    /// The people this device has talked to, most recent first.
+    ///
+    /// The whole list, sent at launch if there is anyone in it and again
+    /// whenever it changes.
+    ContactsChanged {
+        /// Everyone, whether or not they are nearby.
+        contacts: Vec<KnownPeer>,
     },
 
     /// A peer completed an authenticated handshake and presented a **different

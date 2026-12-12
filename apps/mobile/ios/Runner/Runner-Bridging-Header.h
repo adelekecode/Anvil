@@ -10,7 +10,7 @@ typedef int32_t (*AnvilInvokeCallback)(
     const uint8_t *bytes,
     size_t length,
     const char *text);
-typedef intptr_t (*AnvilLoadIdentityCallback)(
+typedef intptr_t (*AnvilLoadCallback)(
     void *context,
     uint8_t *buffer,
     size_t capacity);
@@ -20,7 +20,8 @@ typedef struct {
     void *context;
     AnvilCapabilitiesCallback capabilities;
     AnvilInvokeCallback invoke;
-    AnvilLoadIdentityCallback load_identity;
+    AnvilLoadCallback load_identity;
+    AnvilLoadCallback load_contacts;
     AnvilReleaseCallback release;
 } AnvilPlatformCallbacks;
 

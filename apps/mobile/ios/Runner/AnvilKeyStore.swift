@@ -2,7 +2,7 @@ import Foundation
 import LocalAuthentication
 import Security
 
-/// Identity key storage on iOS (§82).
+/// Identity key storage on iOS (§82), and the contacts that go with it.
 ///
 /// The device identity key belongs in the Keychain with
 /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` — Anvil must work when
@@ -19,7 +19,16 @@ import Security
 /// in use so the diagnostics view does not overstate the guarantee.
 ///
 /// PHASE2.
-enum AnvilKeyStore {
+struct AnvilKeyStore {
+
+    static let identity = AnvilKeyStore(service: "dev.anvil.identity", account: "installation-v1")
+
+    /// Who this device has talked to. As private as the key, and just as
+    /// useless on another device.
+    static let contacts = AnvilKeyStore(service: "dev.anvil.contacts", account: "contacts-v1")
+
+    private let service: String
+    private let account: String
 
     static func hasSecureEnclave() -> Bool {
         // The current implementation uses a this-device-only Keychain item.
@@ -27,7 +36,7 @@ enum AnvilKeyStore {
         false
     }
 
-    static func loadIdentity() -> Data? {
+    func load() -> Data? {
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -41,7 +50,7 @@ enum AnvilKeyStore {
         return result as? Data
     }
 
-    static func storeIdentity(_ data: Data) {
+    func store(_ data: Data) {
         let update = [kSecValueData as String: data]
         let status = SecItemUpdate(baseQuery as CFDictionary, update as CFDictionary)
         if status == errSecSuccess { return }
@@ -59,18 +68,18 @@ enum AnvilKeyStore {
         }
     }
 
-    static func clearIdentity() {
+    func clear() {
         let status = SecItemDelete(baseQuery as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound {
             NSLog("Anvil: Keychain delete failed: \(status)")
         }
     }
 
-    private static var baseQuery: [String: Any] {
+    private var baseQuery: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "dev.anvil.identity",
-            kSecAttrAccount as String: "installation-v1",
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
         ]
     }

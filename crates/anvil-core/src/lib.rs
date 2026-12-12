@@ -77,7 +77,7 @@ pub use error::{
 pub use event::{AppState, ConnectionQuality, Event, EventSink, NullSink, RecordingSink};
 pub use ids::{Epoch, PathId, PeerId, RoomId, SeqNum, StreamId};
 pub use platform::{PlatformAdapter, PlatformEvent};
-pub use time::{Clock, MediaTimestamp, Monotonic, SystemClock, TestClock};
+pub use time::{Clock, MediaTimestamp, Monotonic, SystemClock, TestClock, WallClock};
 
 /// Wire protocol version this build speaks.
 ///

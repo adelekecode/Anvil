@@ -56,12 +56,11 @@ final class AnvilPlatform {
                     text: text.map(String.init(cString:))
                 )
             },
-            load_identity: { context, buffer, capacity in
-                guard context != nil, let data = AnvilKeyStore.loadIdentity() else { return 0 }
-                guard let buffer else { return data.count }
-                guard capacity >= data.count else { return -1 }
-                data.copyBytes(to: buffer, count: data.count)
-                return data.count
+            load_identity: { _, buffer, capacity in
+                AnvilPlatform.hand(AnvilKeyStore.identity.load(), to: buffer, capacity)
+            },
+            load_contacts: { _, buffer, capacity in
+                AnvilPlatform.hand(AnvilKeyStore.contacts.load(), to: buffer, capacity)
             },
             release: { context in
                 guard let context else { return }
@@ -174,8 +173,9 @@ final class AnvilPlatform {
                 Array(raw.bindMemory(to: Int16.self))
             }
             audio.play(samples)
-        case "storeIdentity": AnvilKeyStore.storeIdentity(data)
-        case "clearIdentity": AnvilKeyStore.clearIdentity()
+        case "storeIdentity": AnvilKeyStore.identity.store(data)
+        case "clearIdentity": AnvilKeyStore.identity.clear()
+        case "storeContacts": AnvilKeyStore.contacts.store(data)
         case "requestPermission": requestPermission(text ?? "")
         case "listen": break // NWListener is established by advertise().
         default:
@@ -183,6 +183,17 @@ final class AnvilPlatform {
             return -2
         }
         return 0
+    }
+
+    /// Rust asks for the length first, with no buffer, then for the bytes.
+    private static func hand(
+        _ data: Data?, to buffer: UnsafeMutablePointer<UInt8>?, _ capacity: Int
+    ) -> Int {
+        guard let data else { return 0 }
+        guard let buffer else { return data.count }
+        guard capacity >= data.count else { return -1 }
+        data.copyBytes(to: buffer, count: data.count)
+        return data.count
     }
 
     private func requestPermission(_ capability: String) {

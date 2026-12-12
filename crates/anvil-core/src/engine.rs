@@ -52,7 +52,7 @@ use crate::relay::RelayMonitor;
 use crate::room::{JoinCode, RoomIdentity, RoomState};
 #[cfg(all(feature = "crypto", feature = "opus"))]
 use crate::routing::{resolve_forward, resolve_media, Topology};
-use crate::time::{Clock, Monotonic, SystemClock};
+use crate::time::{Clock, Monotonic, SystemClock, WallClock};
 use crate::transport::TransportManager;
 use crate::{AnvilConfig, AppState, Event, EventSink, PeerId, RoomId};
 
@@ -182,6 +182,12 @@ pub enum Command {
     /// reinstalled". Recorded as unverified, because dismissing a warning is
     /// not the same as checking a fingerprint.
     AcceptIdentityChange {
+        /// Who.
+        peer_id: PeerId,
+    },
+
+    /// Remove someone from the list of people this device has talked to.
+    ForgetContact {
         /// Who.
         peer_id: PeerId,
     },
@@ -527,6 +533,11 @@ impl Engine {
             Command::RenameProfile { display_name } => self.rename_profile(&display_name),
             Command::VerifyPeer { peer_id } => self.set_peer_trust(peer_id, true),
             Command::AcceptIdentityChange { peer_id } => self.set_peer_trust(peer_id, false),
+            Command::ForgetContact { peer_id } => {
+                if self.known_peers.forget_contact(peer_id) {
+                    self.save_contacts();
+                }
+            }
             Command::CallPeer { peer_id } => self.place_call(peer_id),
             Command::AcceptCall => self.accept_call(),
             Command::DeclineCall => self.end_call(CallEnded::Declined),
@@ -927,6 +938,48 @@ impl Engine {
 
         if !updated {
             self.emit_error_message("identity", format!("unknown peer {peer_id}"));
+            return;
+        }
+        // Checking a fingerprint in person is meeting someone.
+        if verified {
+            self.known_peers.contacted(peer_id, WallClock::now());
+        }
+        if self.known_peers.is_contact(peer_id) {
+            self.save_contacts();
+        }
+    }
+
+    /// Note that we talked to someone, so they are remembered.
+    fn contacted(&mut self, peer_id: PeerId) {
+        if self.known_peers.contacted(peer_id, WallClock::now()) {
+            self.save_contacts();
+        }
+    }
+
+    fn save_contacts(&self) {
+        if let Err(error) = self.platform.store_contacts(&self.known_peers.encode_contacts()) {
+            self.emit_error("contacts", &error);
+        }
+        self.announce_contacts();
+    }
+
+    fn announce_contacts(&self) {
+        let contacts = self.known_peers.contacts().into_iter().cloned().collect();
+        self.sink.emit(Event::ContactsChanged { contacts });
+    }
+
+    fn restore_contacts(&mut self) {
+        match self.platform.load_contacts() {
+            Ok(Some(stored)) => {
+                if !self.known_peers.restore_contacts(&stored) {
+                    self.emit_error_message("contacts", "stored contacts are damaged".into());
+                }
+                if !self.known_peers.contacts().is_empty() {
+                    self.announce_contacts();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.emit_error("contacts", &error),
         }
     }
 
@@ -962,6 +1015,9 @@ impl Engine {
                     previous_name,
                     display_name: display_name.to_owned(),
                 });
+                if self.known_peers.is_contact(peer_id) {
+                    self.save_contacts();
+                }
             }
             TofuOutcome::FirstContact | TofuOutcome::Recognised => {}
         }
@@ -1080,6 +1136,9 @@ impl Engine {
 
     /// Hand the microphone and speaker to a call that has just connected.
     fn start_call_audio(&mut self) {
+        if let Some(peer) = self.call.peer() {
+            self.contacted(peer);
+        }
         self.reset_playout();
         self.start_audio();
     }
@@ -1383,6 +1442,7 @@ impl Engine {
 
             PlatformEvent::LifecycleChanged { foreground } => {
                 if foreground && self.profile.is_none() {
+                    self.restore_contacts();
                     self.restore_profile();
                 }
                 tracing::info!(foreground, "lifecycle changed");
@@ -1664,11 +1724,13 @@ impl Engine {
                 self.history.record(message.clone());
                 self.sink.emit(Event::MessageReceived { message });
                 let _ = self.send_control(peer, crate::crypto::AppControl::ChatAck { id });
+                self.contacted(peer);
             }
             crate::crypto::AppControl::ChatAck { id } => {
                 if self.history.update_delivery(id, DeliveryState::Delivered) {
                     self.sink
                         .emit(Event::MessageDelivery { id, delivery: DeliveryState::Delivered });
+                    self.contacted(peer);
                 }
             }
             crate::crypto::AppControl::RoomJoin { code } => {
@@ -1763,6 +1825,7 @@ impl Engine {
             let members: Vec<PeerId> = room.participants.keys().copied().collect();
             (*room.room_id.as_bytes(), new_epoch, members)
         };
+        self.contacted(peer);
 
         let _ = self.send_control(
             peer,
@@ -1839,6 +1902,7 @@ impl Engine {
             room: self.room.as_ref().expect("room installed").snapshot(),
         });
         self.set_state(AppState::Connected);
+        self.contacted(host);
         self.start_audio();
     }
 

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anvil_core::audio::PcmFrame;
+use anvil_core::chat::Conversation;
 use anvil_core::crypto::PublicIdentity;
 use anvil_core::diagnostics::Counters;
 use anvil_core::discovery::{Advertisement, PeerAdvertisement};
@@ -45,6 +46,8 @@ struct Phone {
     sent: Mutex<VecDeque<Sent>>,
     speaker: Mutex<Vec<i16>>,
     microphone_on: Mutex<bool>,
+    /// What is still there after the app restarts.
+    contacts: Mutex<Option<Vec<u8>>>,
 }
 
 impl DiscoveryAdapter for Phone {
@@ -118,6 +121,13 @@ impl KeyStoreAdapter for Phone {
         Ok(())
     }
     fn clear_identity(&self) -> Result<()> {
+        Ok(())
+    }
+    fn load_contacts(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.contacts.lock().unwrap().clone())
+    }
+    fn store_contacts(&self, bytes: &[u8]) -> Result<()> {
+        *self.contacts.lock().unwrap() = Some(bytes.to_vec());
         Ok(())
     }
 }
@@ -300,6 +310,12 @@ impl Nearby {
                 _ => None,
             })
             .expect("diagnostics")
+    }
+
+    /// Who a device lists as a connection, by name.
+    fn contacts(&self, device: usize) -> Vec<String> {
+        let contacts = self.engines[device].known_peers().contacts();
+        contacts.iter().map(|contact| contact.display_name.clone()).collect()
     }
 
     /// Place and answer a call.
@@ -502,4 +518,65 @@ fn a_room_opened_long_after_meeting_can_be_joined_by_code() {
     assert!(nearby.heard(1));
     nearby.talk(1);
     assert!(nearby.heard(0));
+}
+
+#[test]
+fn people_you_talk_to_become_contacts_and_people_you_pass_do_not() {
+    let mut nearby = Nearby::new(&["Alice", "Bob", "Carol", "Stranger"]);
+    for other in 1..4 {
+        nearby.introduce(0, other);
+    }
+    assert!(nearby.contacts(0).is_empty(), "being nearby is not a connection");
+
+    // A call nobody answers connects nobody.
+    let stranger = nearby.id(3);
+    nearby.command(0, Command::CallPeer { peer_id: stranger });
+    nearby.command(0, Command::EndCall);
+    assert!(nearby.contacts(0).is_empty());
+
+    nearby.connect_call(0, 1);
+    nearby.command(0, Command::EndCall);
+    assert_eq!(nearby.contacts(0), ["Bob"]);
+    assert_eq!(nearby.contacts(1), ["Alice"]);
+
+    let carol = nearby.id(2);
+    nearby.command(
+        0,
+        Command::SendMessage { conversation: Conversation::Direct(carol), body: "hi".into() },
+    );
+    let mut names = nearby.contacts(0);
+    names.sort();
+    assert_eq!(names, ["Bob", "Carol"]);
+    assert_eq!(nearby.contacts(2), ["Alice"]);
+}
+
+#[test]
+fn contacts_are_still_there_after_a_restart() {
+    let mut nearby = Nearby::new(&["Alice", "Bob"]);
+    nearby.introduce(0, 1);
+    nearby.connect_call(0, 1);
+
+    // A new engine on the same phone, as after closing and reopening the app.
+    let sink = Arc::new(RecordingSink::new());
+    let (mut restarted, _handle) = Engine::new(
+        AnvilConfig::default(),
+        nearby.phones[0].clone(),
+        sink.clone(),
+        nearby.clock.clone(),
+        PeerId::UNSPECIFIED,
+    );
+    restarted
+        .handle_command(Command::Platform(PlatformEvent::LifecycleChanged { foreground: true }));
+
+    let announced = sink.events().into_iter().find_map(|event| match event {
+        Event::ContactsChanged { contacts } => Some(contacts),
+        _ => None,
+    });
+    let announced = announced.expect("the app is told who it knows");
+    assert_eq!(announced[0].display_name, "Bob");
+    assert_eq!(announced[0].peer_id, nearby.id(1));
+
+    restarted.handle_command(Command::ForgetContact { peer_id: nearby.id(1) });
+    assert!(restarted.known_peers().contacts().is_empty());
+    assert_eq!(nearby.phones[0].contacts.lock().unwrap().as_deref(), Some(&[1u8][..]));
 }

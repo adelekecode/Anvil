@@ -40,6 +40,9 @@ class AnvilController extends ChangeNotifier {
   RoomSnapshot? _room;
 
   final Map<String, DiscoveredPeer> _peers = {};
+
+  /// By peer id, in the order the core sent them: most recent first.
+  final Map<String, Contact> _contacts = {};
   final Map<String, String> _transports = {};
   final Map<String, List<ChatMessage>> _conversations = {};
   final Map<String, int> _unread = {};
@@ -47,6 +50,7 @@ class AnvilController extends ChangeNotifier {
   ConversationRef? _viewing;
 
   CallPhase _callPhase = CallPhase.idle;
+  Stopwatch? _callClock;
   String? _callPeerId;
   String? _callPeerName;
   String? _callEndedMessage;
@@ -123,17 +127,37 @@ class AnvilController extends ChangeNotifier {
     return null;
   }
 
+  /// Everyone this device has talked to, nearby or not, most recent first.
+  List<Contact> get contacts => _contacts.values.toList();
+
+  Contact? contactByFingerprint(String fingerprint) {
+    for (final contact in _contacts.values) {
+      if (contact.fingerprint == fingerprint) return contact;
+    }
+    return null;
+  }
+
+  /// What to call someone, even if they have just gone out of range.
+  String? nameOf(String peerId) =>
+      peerById(peerId)?.displayName ?? _contacts[peerId]?.displayName;
+
   /// Which transport is carrying media for a peer, for the diagnostics view.
   String? transportFor(String peerId) => _transports[peerId];
 
   // --- calls ------------------------------------------------------------
 
   CallPhase get callPhase => _callPhase;
+
+  /// How long the two of you have been talking; null until the call connects.
+  ///
+  /// Kept here rather than by the call screen so it counts from when the call
+  /// connected, whatever was on screen at the time.
+  Duration? get callElapsed => _callClock?.elapsed;
   String? get callPeerId => _callPeerId;
 
   /// Best available name for the other party.
   String get callPeerName =>
-      _callPeerName ?? (_callPeerId == null ? '' : peerById(_callPeerId!)?.displayName ?? 'Unknown');
+      _callPeerName ?? (_callPeerId == null ? '' : nameOf(_callPeerId!) ?? 'Unknown');
 
   /// Set when a call ends, so the UI can say why. Cleared on acknowledgement.
   String? get callEndedMessage => _callEndedMessage;
@@ -220,6 +244,8 @@ class AnvilController extends ChangeNotifier {
     _clearWarningFor(peerId);
   }
 
+  void forgetContact(String peerId) => _api.forgetContact(peerId);
+
   void clearError() {
     _lastError = null;
     notifyListeners();
@@ -244,17 +270,23 @@ class AnvilController extends ChangeNotifier {
         // Preserve anything we already learned about them — a fresh
         // advertisement carries less than the confirmed record does.
         final existing = _peers[peer.fingerprint];
-        _peers[peer.fingerprint] = existing == null
+        _peers[peer.fingerprint] = _recognise(existing == null
             ? peer
             : peer.copyWith(
                 peerId: existing.peerId,
                 trust: existing.trust,
                 known: existing.known,
                 confirmed: existing.confirmed || peer.confirmed,
-              );
+              ));
 
       case PeerLost(:final peerId):
-        _peers.removeWhere((_, peer) => peer.fingerprint == peerId);
+        _peers.removeWhere((_, peer) => peer.peerId == peerId);
+
+      case ContactsChanged(:final contacts):
+        _contacts
+          ..clear()
+          ..addEntries(contacts.map((contact) => MapEntry(contact.peerId, contact)));
+        _peers.updateAll((_, peer) => _recognise(peer));
 
       case IdentityChanged(
           :final peerId,
@@ -276,18 +308,18 @@ class AnvilController extends ChangeNotifier {
         _updatePeerById(peerId, (peer) => peer.copyWith(displayName: displayName));
 
       case IncomingCall(:final peerId, :final displayName):
-        _callPhase = CallPhase.incoming;
+        _setCallPhase(CallPhase.incoming);
         _callPeerId = peerId;
         _callPeerName = displayName;
 
       case CallStateChanged(:final phase, :final peerId, :final displayName):
-        _callPhase = phase;
+        _setCallPhase(phase);
         _callPeerId = peerId ?? (phase == CallPhase.idle ? null : _callPeerId);
         if (displayName != null) _callPeerName = displayName;
         if (phase == CallPhase.idle) _callPeerName = null;
 
       case CallFinished(:final reason):
-        _callPhase = CallPhase.idle;
+        _setCallPhase(CallPhase.idle);
         _callEndedMessage = reason.description;
         _callPeerId = null;
         _callPeerName = null;
@@ -373,6 +405,22 @@ class AnvilController extends ChangeNotifier {
     }
 
     notifyListeners();
+  }
+
+  void _setCallPhase(CallPhase phase) {
+    _callPhase = phase;
+    if (phase == CallPhase.active) {
+      _callClock ??= Stopwatch()..start();
+    } else {
+      _callClock = null;
+    }
+  }
+
+  /// Adds what we remember about someone to what discovery says.
+  DiscoveredPeer _recognise(DiscoveredPeer peer) {
+    final contact = _contacts[peer.peerId];
+    if (contact != null) return peer.copyWith(known: true, trust: contact.trust);
+    return peer.known ? peer.copyWith(known: false, forgetTrust: true) : peer;
   }
 
   void _recordMessage(ChatMessage message) {
