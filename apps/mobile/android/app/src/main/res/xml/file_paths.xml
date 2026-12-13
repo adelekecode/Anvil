@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Voice notes, photos and files in chats all live in the cache folder. Each is
+     shared one at a time, and only with the app the user opens it in. -->
+<paths>
+    <cache-path name="chat" path="." />
+</paths>

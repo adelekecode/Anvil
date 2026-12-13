@@ -33,6 +33,9 @@
 //! [`Event::Error`] with the layer named, rather than silently doing nothing —
 //! an unimplemented path should be loud.
 
+#[cfg(feature = "crypto")]
+mod files;
+
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 
@@ -238,6 +241,15 @@ pub enum Command {
         /// What it says.
         body: String,
     },
+    /// Send someone a file from this device.
+    SendFile {
+        /// Who to.
+        peer_id: PeerId,
+        /// Where it is. Read while it is being sent, so it must stay there.
+        source: std::path::PathBuf,
+        /// What it is. The size is taken from the file itself.
+        info: crate::chat::FileInfo,
+    },
 
     /// Join a room using the code the host read out.
     JoinRoomByCode {
@@ -324,6 +336,8 @@ pub struct Engine {
     known_peers: KnownPeers,
     call: CallState,
     history: History,
+    #[cfg(feature = "crypto")]
+    files: files::Files,
 
     peers: PeerTable,
     /// QUIC paths whose peer has yet to prove who they are, and who discovery
@@ -417,6 +431,8 @@ impl Engine {
             known_peers: KnownPeers::new(),
             call: CallState::Idle,
             history: History::new(),
+            #[cfg(feature = "crypto")]
+            files: files::Files::default(),
             peers: PeerTable::new(),
             pending_paths: std::collections::HashMap::new(),
             redials: std::collections::HashMap::new(),
@@ -567,6 +583,12 @@ impl Engine {
             Command::AcceptCall => self.accept_call(),
             Command::DeclineCall => self.end_call(CallEnded::Declined),
             Command::EndCall => self.end_call(CallEnded::HungUp),
+            Command::SendFile { peer_id, source, info } => {
+                #[cfg(feature = "crypto")]
+                self.send_file(peer_id, &source, info);
+                #[cfg(not(feature = "crypto"))]
+                let _ = (peer_id, source, info);
+            }
             Command::SendMessage { conversation, body } => {
                 self.send_message(conversation, &body);
             }
@@ -1227,6 +1249,10 @@ impl Engine {
 
         let delivery = if delivered { DeliveryState::Sent } else { DeliveryState::Undeliverable };
 
+        self.set_delivery(id, delivery);
+    }
+
+    fn set_delivery(&mut self, id: crate::chat::MessageId, delivery: DeliveryState) {
         self.history.update_delivery(id, delivery);
         self.sink.emit(Event::MessageDelivery { id, delivery });
     }
@@ -1550,6 +1576,7 @@ impl Engine {
         {
             self.handshakes.remove(&path);
             self.secure_control.remove(&path);
+            self.end_transfers_on(path);
         }
     }
 
@@ -1695,6 +1722,12 @@ impl Engine {
     }
 
     fn on_reliable(&mut self, path: crate::PathId, data: &[u8]) {
+        // Our side of a link can go first, with theirs still delivering. That
+        // is not a new failure, and must not put off reconnecting.
+        if !self.transport.path(path).is_some_and(crate::transport::Path::is_usable) {
+            tracing::debug!(?path, "record for a path that is gone");
+            return;
+        }
         #[cfg(feature = "crypto")]
         {
             if crate::crypto::SecureControl::is_record(data) {
@@ -1819,6 +1852,15 @@ impl Engine {
             .active_path(peer)
             .map(|path| path.id)
             .ok_or(crate::TransportError::NoPath(peer))?;
+        self.send_control_on(path, message)
+    }
+
+    #[cfg(feature = "crypto")]
+    fn send_control_on(
+        &mut self,
+        path: crate::PathId,
+        message: crate::crypto::AppControl,
+    ) -> crate::Result<()> {
         let record = self
             .secure_control
             .get_mut(&path)
@@ -1897,6 +1939,16 @@ impl Engine {
                     self.contacted(peer);
                 }
             }
+            crate::crypto::AppControl::FileOffer { id, info } => {
+                self.handle_file_offer(path, peer, id, info);
+            }
+            crate::crypto::AppControl::FileChunk { id, data } => {
+                self.handle_file_chunk(path, id, &data);
+            }
+            crate::crypto::AppControl::FileAck { id, received } => {
+                self.handle_file_ack(path, id, received);
+            }
+            crate::crypto::AppControl::FileCancel { id } => self.handle_file_cancel(path, id),
             crate::crypto::AppControl::RoomJoin { code } => {
                 self.handle_room_join_request(peer, &code);
             }

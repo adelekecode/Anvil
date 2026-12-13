@@ -17,6 +17,9 @@ dependencies:
   # Runtime permission requests. The protocol never asks for a permission
   # itself — it reports that one is required and the UI decides how to ask.
   permission_handler: ^11.3.0
+  image_picker: ^1.2.4
+  file_selector: ^1.1.0
+  path_provider: ^2.1.6
 
 dev_dependencies:
   flutter_test:

@@ -3,6 +3,7 @@ package dev.anvil.anvil
 import android.content.Intent
 import dev.anvil.AnvilAlerts
 import dev.anvil.AnvilPlatform
+import dev.anvil.ChatMedia
 import dev.anvil.PermissionQueue
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -13,12 +14,16 @@ class MainActivity : FlutterActivity() {
     private val permissionQueue = PermissionQueue(this)
     private var anvilPlatform: AnvilPlatform? = null
     private var alerts: AnvilAlerts? = null
+    private var chatMedia: ChatMedia? = null
     private var channel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         alerts = AnvilAlerts(this, permissionQueue).apply {
+            connect(flutterEngine.dartExecutor.binaryMessenger)
+        }
+        chatMedia = ChatMedia(this, permissionQueue).apply {
             connect(flutterEngine.dartExecutor.binaryMessenger)
         }
         val platform = AnvilPlatform(this, permissionQueue)
@@ -53,6 +58,8 @@ class MainActivity : FlutterActivity() {
         channel = null
         alerts?.disconnect()
         alerts = null
+        chatMedia?.disconnect()
+        chatMedia = null
         anvilPlatform?.detach()
         anvilPlatform = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -88,6 +95,7 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         permissionQueue.onResult(requestCode)
         anvilPlatform?.onRequestPermissionsResult(requestCode, grantResults)
+        chatMedia?.onRequestPermissionsResult(requestCode, grantResults)
     }
 
     private companion object {

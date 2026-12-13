@@ -9,7 +9,7 @@
 //! matching Dart convention rather than Rust's, because that is the side that
 //! reads them by hand.
 
-use anvil_core::chat::Conversation;
+use anvil_core::chat::{Attachment, Conversation, FileInfo, FileKind};
 use anvil_core::discovery::{Advertisement, PeerAdvertisement, FINGERPRINT_LEN};
 use anvil_core::identity::{parse_peer_id, KnownPeer, TrustState};
 use anvil_core::peer::{CallEnded, CallState};
@@ -36,6 +36,10 @@ pub fn config_from_json(text: &str) -> Option<AnvilConfig> {
     }
     if let Some(bps) = value.get("bitrateBps").and_then(Value::as_u64) {
         config.audio.target_bitrate_bps = bps as u32;
+    }
+
+    if let Some(directory) = value.get("filesDir").and_then(Value::as_str) {
+        config.files_dir = Some(directory.into());
     }
 
     Some(config)
@@ -75,6 +79,32 @@ pub fn command_from_json(text: &str) -> Option<Command> {
         "sendMessage" => Command::SendMessage {
             conversation: conversation_from_json(&value)?,
             body: value.get("body")?.as_str()?.to_owned(),
+        },
+
+        "sendFile" => Command::SendFile {
+            peer_id: parse_peer_id(value.get("peerId")?.as_str()?)?,
+            source: value.get("path")?.as_str()?.into(),
+            info: FileInfo {
+                kind: file_kind_from_name(value.get("kind")?.as_str()?)?,
+                name: value.get("name")?.as_str()?.to_owned(),
+                size: 0,
+                duration_ms: value
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .and_then(|ms| u32::try_from(ms).ok())
+                    .unwrap_or_default(),
+                waveform: value
+                    .get("waveform")
+                    .and_then(Value::as_array)
+                    .map(|levels| {
+                        levels
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .map(|level| level.min(255) as u8)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
         },
 
         "joinRoomByCode" => {
@@ -286,9 +316,17 @@ pub fn event_to_json(event: &Event) -> String {
             "from": anvil_core::identity::peer_id_string(message.from),
             "conversation": conversation_to_json(message.conversation),
             "body": message.body,
+            "attachment": message.attachment.as_ref().map(attachment_to_json),
             "atMs": message.at.as_millis(),
             "outbound": message.outbound,
             "delivery": delivery_to_json(message.delivery),
+        }),
+
+        Event::MessageProgress { id, done, total } => json!({
+            "type": "messageProgress",
+            "id": id.to_hex(),
+            "done": done,
+            "total": total,
         }),
 
         Event::MessageDelivery { id, delivery } => json!({
@@ -423,6 +461,31 @@ fn conversation_from_json(value: &Value) -> Option<Conversation> {
     }
     let room = value.get("roomId").and_then(Value::as_str)?;
     Some(Conversation::Room(room_id_from_hex(room)?))
+}
+
+fn file_kind_from_name(name: &str) -> Option<FileKind> {
+    Some(match name {
+        "voice" => FileKind::Voice,
+        "image" => FileKind::Image,
+        "document" => FileKind::Document,
+        _ => return None,
+    })
+}
+
+fn attachment_to_json(attachment: &Attachment) -> Value {
+    let info = &attachment.info;
+    json!({
+        "kind": match info.kind {
+            FileKind::Voice => "voice",
+            FileKind::Image => "image",
+            FileKind::Document => "document",
+        },
+        "name": info.name,
+        "size": info.size,
+        "durationMs": info.duration_ms,
+        "waveform": info.waveform,
+        "path": attachment.path.to_string_lossy(),
+    })
 }
 
 fn conversation_to_json(conversation: Conversation) -> Value {
@@ -703,6 +766,24 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_voice_note_can_be_sent_and_reported() {
+        let peer = anvil_core::identity::peer_id_string(anvil_core::PeerId([3; 32]));
+        let command = format!(
+            r#"{{"type":"sendFile","peerId":"{peer}","path":"/tmp/a.m4a","name":"a.m4a",
+                "kind":"voice","durationMs":1500,"waveform":[0,90,999]}}"#
+        );
+        let Some(Command::SendFile { source, info, .. }) = command_from_json(&command) else {
+            panic!("not understood");
+        };
+        assert_eq!((info.duration_ms, info.waveform.as_slice()), (1_500, &[0, 90, 255][..]));
+
+        let json = attachment_to_json(&Attachment { info, path: source });
+        assert_eq!(json["kind"], "voice");
+        assert_eq!(json["path"], "/tmp/a.m4a");
+        assert_eq!(json["waveform"], json!([0, 90, 255]));
     }
 
     #[test]

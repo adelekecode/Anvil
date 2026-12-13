@@ -395,6 +395,62 @@ class ConversationRef {
   int get hashCode => key.hashCode;
 }
 
+/// How an attachment is shown.
+enum AttachmentKind {
+  voice,
+  image,
+  document;
+
+  static AttachmentKind parse(String? name) => AttachmentKind.values.firstWhere(
+        (kind) => kind.name == name,
+        orElse: () => AttachmentKind.document,
+      );
+}
+
+/// A photo, voice note or document sent in a chat.
+class Attachment {
+  const Attachment({
+    required this.kind,
+    required this.name,
+    required this.path,
+    this.size = 0,
+    this.duration = Duration.zero,
+    this.waveform = const [],
+  });
+
+  factory Attachment.fromJson(Map<String, dynamic> json) => Attachment(
+        kind: AttachmentKind.parse(json['kind'] as String?),
+        name: json['name'] as String? ?? '',
+        path: json['path'] as String? ?? '',
+        size: json['size'] as int? ?? 0,
+        duration: Duration(milliseconds: json['durationMs'] as int? ?? 0),
+        waveform: (json['waveform'] as List<dynamic>? ?? const []).cast<int>(),
+      );
+
+  final AttachmentKind kind;
+
+  /// What to call it. For someone else's file, their choice of words: it is
+  /// cleaned by the core, and never used as a path.
+  final String name;
+
+  /// Where it is on this device. Incomplete until the message is delivered.
+  final String path;
+  final int size;
+
+  /// Length of a voice note.
+  final Duration duration;
+
+  /// Loudness of a voice note over time, 0 to 255.
+  final List<int> waveform;
+
+  /// In words, where there is no room to show it.
+  String get summary => switch (kind) {
+        AttachmentKind.voice => '🎤 Voice message',
+        AttachmentKind.image => '📷 Photo',
+        AttachmentKind.document => '📄 $name',
+      };
+}
+
 /// One message.
 class ChatMessage {
   const ChatMessage({
@@ -407,12 +463,24 @@ class ChatMessage {
     required this.delivery,
     required this.deliveredCount,
     required this.totalCount,
+    this.attachment,
+    this.progress = 0,
+    this.time,
   });
 
   final String id;
   final String from;
   final ConversationRef conversation;
+
+  /// Empty when there is an [attachment].
   final String body;
+  final Attachment? attachment;
+
+  /// How much of the attachment has been sent or received, 0 to 1.
+  final double progress;
+
+  /// When this device sent or received it, by its own clock.
+  final DateTime? time;
 
   /// Local monotonic milliseconds, not wall clock.
   ///
@@ -431,8 +499,12 @@ class ChatMessage {
     MessageDelivery? delivery,
     int? deliveredCount,
     int? totalCount,
+    double? progress,
   }) =>
       ChatMessage(
+        attachment: attachment,
+        progress: progress ?? this.progress,
+        time: time,
         id: id,
         from: from,
         conversation: conversation,
@@ -450,8 +522,11 @@ class ChatMessage {
     if (conversation == null) return null;
 
     final delivery = json['delivery'] as Map<String, dynamic>?;
+    final attachment = json['attachment'] as Map<String, dynamic>?;
 
     return ChatMessage(
+      attachment: attachment == null ? null : Attachment.fromJson(attachment),
+      time: DateTime.now(),
       id: json['id'] as String? ?? '',
       from: json['from'] as String? ?? '',
       conversation: conversation,
@@ -509,6 +584,11 @@ sealed class AnvilEvent {
           reason: CallEndReason.parse(json['reason'] as String?),
         ),
       'messageReceived' => MessageReceived(ChatMessage.fromJson(json)),
+      'messageProgress' => MessageProgress(
+          id: json['id'] as String? ?? '',
+          done: json['done'] as int? ?? 0,
+          total: json['total'] as int? ?? 1,
+        ),
       'messageDelivery' => MessageDeliveryChanged(
           id: json['id'] as String? ?? '',
           delivery: MessageDelivery.parse(
@@ -643,6 +723,20 @@ class CallFinished extends AnvilEvent {
 class MessageReceived extends AnvilEvent {
   const MessageReceived(this.message);
   final ChatMessage? message;
+}
+
+class MessageProgress extends AnvilEvent {
+  const MessageProgress({
+    required this.id,
+    required this.done,
+    required this.total,
+  });
+
+  final String id;
+
+  /// Bytes so far, out of [total].
+  final int done;
+  final int total;
 }
 
 class MessageDeliveryChanged extends AnvilEvent {

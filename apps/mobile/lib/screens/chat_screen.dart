@@ -11,11 +11,14 @@
 // front is kinder than letting them discover it from a message that never
 // arrives.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/anvil_event.dart';
+import '../services/chat_media.dart';
 import '../state/anvil_controller.dart';
+import '../widgets/chat_composer.dart';
 import '../widgets/message_bubble.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -35,8 +38,13 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  final _input = TextEditingController();
   final _scroll = ScrollController();
+  final _media = ChatMedia.instance;
+  late final AppLifecycleListener _lifecycle;
+  late int _shown = _messages.length;
+
+  List<ChatMessage> get _messages =>
+      widget.controller.messages(widget.conversation);
 
   @override
   void initState() {
@@ -46,20 +54,31 @@ class _ChatScreenState extends State<ChatScreen> {
       if (mounted) widget.controller.startViewing(widget.conversation);
     });
     widget.controller.addListener(_onChanged);
+    // A recording must not carry on unseen. It waits to be sent or deleted.
+    _lifecycle = AppLifecycleListener(
+      onHide: () => unawaited(_media.stopRecording()),
+    );
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onChanged);
     widget.controller.stopViewing(widget.conversation);
-    _input.dispose();
+    _lifecycle.dispose();
+    unawaited(_media.discardRecording());
+    unawaited(_media.pause());
     _scroll.dispose();
     super.dispose();
   }
 
   void _onChanged() {
     widget.controller.markRead(widget.conversation);
-    _scrollToEnd();
+    if (widget.controller.usingAudio) unawaited(_media.yieldAudio());
+    // Only for something new. Progress and ticks must not pull the user away
+    // from what they have scrolled back to read.
+    final count = _messages.length;
+    if (count > _shown) _scrollToEnd();
+    _shown = count;
   }
 
   void _scrollToEnd() {
@@ -73,22 +92,13 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  void _send() {
-    final body = _input.text.trim();
-    if (body.isEmpty) return;
-
-    HapticFeedback.lightImpact();
-    widget.controller.sendMessage(widget.conversation, body);
-    _input.clear();
-    _scrollToEnd();
-  }
-
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: widget.controller,
       builder: (context, _) {
-        final messages = widget.controller.messages(widget.conversation);
+        final messages = _messages;
+        final peerId = widget.conversation.peerId;
 
         return Scaffold(
           appBar: AppBar(
@@ -105,8 +115,18 @@ class _ChatScreenState extends State<ChatScreen> {
                         itemCount: messages.length,
                         itemBuilder: (context, index) {
                           final message = messages[index];
+                          final next = index + 1 < messages.length
+                              ? messages[index + 1]
+                              : null;
                           return MessageBubble(
+                            key: ValueKey(message.id),
                             message: message,
+                            media: _media,
+                            audioInUse: widget.controller.usingAudio,
+                            lastInGroup: next?.from != message.from,
+                            onRetry: widget.conversation.isDirect
+                                ? () => widget.controller.resend(message)
+                                : null,
                             senderName: widget.conversation.isDirect
                                 ? null
                                 : _nameFor(message.from),
@@ -114,7 +134,15 @@ class _ChatScreenState extends State<ChatScreen> {
                         },
                       ),
               ),
-              _Composer(controller: _input, onSend: _send),
+              ChatComposer(
+                media: _media,
+                audioInUse: () => widget.controller.usingAudio,
+                onText: (body) =>
+                    widget.controller.sendMessage(widget.conversation, body),
+                onFile: peerId == null
+                    ? null
+                    : (file) => widget.controller.sendFile(peerId, file),
+              ),
             ],
           ),
         );
@@ -160,49 +188,6 @@ class _EmptyConversation extends StatelessWidget {
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall
                   ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Composer extends StatelessWidget {
-  const _Composer({required this.controller, required this.onSend});
-
-  final TextEditingController controller;
-  final VoidCallback onSend;
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: TextField(
-                controller: controller,
-                minLines: 1,
-                maxLines: 5,
-                textInputAction: TextInputAction.send,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(
-                  hintText: 'Message…',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                  contentPadding:
-                      EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                ),
-                onSubmitted: (_) => onSend(),
-              ),
-            ),
-            const SizedBox(width: 4),
-            IconButton.filled(
-              icon: const Icon(Icons.send),
-              onPressed: onSend,
             ),
           ],
         ),

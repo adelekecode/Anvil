@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let anvilPlatform = AnvilPlatform()
+  private let chatMedia = ChatMedia()
   private var anvilChannel: FlutterMethodChannel?
 
   override func application(
@@ -18,6 +19,7 @@ import UIKit
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
     AnvilAlerts.shared.connect(engineBridge.applicationRegistrar.messenger())
+    chatMedia.connect(engineBridge.applicationRegistrar.messenger())
 
     let channel = FlutterMethodChannel(
       name: "dev.anvil/platform",

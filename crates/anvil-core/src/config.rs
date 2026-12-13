@@ -29,6 +29,9 @@ pub struct AnvilConfig {
     /// Emit verbose diagnostics events (§92). Off by default: the event volume
     /// is high enough to matter on a phone.
     pub diagnostics: bool,
+
+    /// Where files other people send are kept. Without one they are refused.
+    pub files_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for AnvilConfig {
@@ -39,6 +42,7 @@ impl Default for AnvilConfig {
             transport: TransportConfig::default(),
             relay: RelayConfig::default(),
             diagnostics: false,
+            files_dir: None,
         }
     }
 }

@@ -148,6 +148,9 @@ class AnvilController extends ChangeNotifier {
 
   CallPhase get callPhase => _callPhase;
 
+  /// Whether a call or room has the microphone and speaker.
+  bool get usingAudio => _callPhase != CallPhase.idle || _room != null;
+
   /// How long the two of you have been talking; null until the call connects.
   ///
   /// Kept here rather than by the call screen so it counts from when the call
@@ -212,6 +215,23 @@ class AnvilController extends ChangeNotifier {
     } else {
       _api.sendRoomMessage(conversation.roomId!, body);
     }
+  }
+
+  void sendFile(String peerId, Attachment file) => _api.sendFile(peerId, file);
+
+  /// Send a message that did not arrive again, in place of the failed one.
+  void resend(ChatMessage message) {
+    final key = message.conversation.key;
+    _conversations[key] = [
+      ...?_conversations[key]?.where((other) => other.id != message.id),
+    ];
+    final attachment = message.attachment;
+    if (attachment == null) {
+      sendMessage(message.conversation, message.body);
+    } else {
+      sendFile(message.conversation.peerId!, attachment);
+    }
+    notifyListeners();
   }
 
   void createRoom() => _api.createRoom();
@@ -333,7 +353,16 @@ class AnvilController extends ChangeNotifier {
           :final deliveredCount,
           :final totalCount
         ):
-        _updateDelivery(id, delivery, deliveredCount, totalCount);
+        _updateMessage(
+            id,
+            (message) => message.copyWith(
+                  delivery: delivery,
+                  deliveredCount: deliveredCount,
+                  totalCount: totalCount,
+                ));
+
+      case MessageProgress(:final id, :final done, :final total):
+        _updateMessage(id, (message) => message.copyWith(progress: done / total));
 
       case RoomCreated(:final roomId, :final shortId, :final joinCode):
         // The join code arrives with creation and nowhere else, so hold it
@@ -437,22 +466,13 @@ class AnvilController extends ChangeNotifier {
     }
   }
 
-  void _updateDelivery(
-    String id,
-    MessageDelivery delivery,
-    int deliveredCount,
-    int totalCount,
-  ) {
+  void _updateMessage(String id, ChatMessage Function(ChatMessage) change) {
     for (final entry in _conversations.entries) {
       final index = entry.value.indexWhere((m) => m.id == id);
       if (index == -1) continue;
 
       final updated = [...entry.value];
-      updated[index] = updated[index].copyWith(
-        delivery: delivery,
-        deliveredCount: deliveredCount,
-        totalCount: totalCount,
-      );
+      updated[index] = change(updated[index]);
       _conversations[entry.key] = updated;
       return;
     }

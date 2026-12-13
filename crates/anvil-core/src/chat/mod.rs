@@ -23,8 +23,10 @@
 //! Live delivery only. See [`message`] for why store-and-forward is deferred
 //! and what the UI must say instead of pretending.
 
+mod attachment;
 mod history;
 mod message;
 
+pub use attachment::{Attachment, FileInfo, FileKind, MAX_FILE_SIZE, MAX_WAVEFORM};
 pub use history::{History, MAX_PER_CONVERSATION};
 pub use message::{Conversation, DeliveryState, Message, MessageError, MessageId, MAX_BODY};

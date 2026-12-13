@@ -26,6 +26,7 @@
 //! **History is local and permanent.** What is unavailable offline is
 //! *delivery*, not the record of what was said.
 
+use super::Attachment;
 use crate::time::Monotonic;
 use crate::{PeerId, RoomId};
 
@@ -130,15 +131,18 @@ pub struct Message {
     pub from: PeerId,
     /// Where it belongs.
     pub conversation: Conversation,
-    /// Body. Already length-checked.
+    /// Body. Already length-checked. Empty when there is an attachment.
     pub body: String,
+    /// A photo, voice note or document sent instead of text.
+    pub attachment: Option<Attachment>,
     /// Local monotonic time it was composed or received.
     ///
     /// Deliberately not the sender's wall clock: with no internet there is no
     /// agreed time, and displaying a sender-controlled timestamp lets anyone
     /// place a message anywhere in your history.
     pub at: Monotonic,
-    /// Delivery state. Only meaningful for outbound messages.
+    /// How far it has got. An inbound message is only ever anything but
+    /// delivered while its attachment is arriving, or if that failed.
     pub delivery: DeliveryState,
     /// Whether this device wrote it.
     pub outbound: bool,
@@ -183,10 +187,46 @@ impl Message {
             from,
             conversation,
             body: trimmed.to_owned(),
+            attachment: None,
             at,
             delivery: DeliveryState::Pending,
             outbound: true,
         })
+    }
+
+    /// Compose an outbound file.
+    #[must_use]
+    pub fn compose_file(from: PeerId, to: PeerId, file: Attachment, at: Monotonic) -> Self {
+        Self {
+            id: MessageId::generate(),
+            from,
+            conversation: Conversation::Direct(to),
+            body: String::new(),
+            attachment: Some(file),
+            at,
+            delivery: DeliveryState::Pending,
+            outbound: true,
+        }
+    }
+
+    /// Record a file that has started to arrive.
+    #[must_use]
+    pub const fn received_file(
+        id: MessageId,
+        from: PeerId,
+        file: Attachment,
+        at: Monotonic,
+    ) -> Self {
+        Self {
+            id,
+            from,
+            conversation: Conversation::Direct(from),
+            body: String::new(),
+            attachment: Some(file),
+            at,
+            delivery: DeliveryState::Pending,
+            outbound: false,
+        }
     }
 
     /// Record a message that arrived.
@@ -216,6 +256,7 @@ impl Message {
             from,
             conversation,
             body,
+            attachment: None,
             at,
             delivery: DeliveryState::Delivered,
             outbound: false,

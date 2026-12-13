@@ -11,10 +11,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/anvil_event.dart';
 import 'anvil_bindings.dart';
@@ -69,7 +72,10 @@ class AnvilApi {
   }) async {
     final bindings = AnvilBindings.load();
 
+    final filesDir = await _freshFilesDir();
+
     final config = jsonEncode({
+      if (filesDir != null) 'filesDir': filesDir,
       'displayName': displayName,
       'diagnostics': diagnostics,
     });
@@ -91,6 +97,48 @@ class AnvilApi {
       rethrow;
     }
   }
+
+  /// Where files other people send are kept.
+  ///
+  /// Emptied on every start. Conversations live in memory only, so nothing that
+  /// was in there can be reached any more. The same goes for what we sent.
+  static Future<String?> _freshFilesDir() async {
+    try {
+      final cache = await getTemporaryDirectory();
+      for (final path in {cache.path, Directory.systemTemp.path}) {
+        await deleteSentFiles(Directory(path));
+      }
+      final directory = Directory('${cache.path}/received');
+      if (await directory.exists()) await directory.delete(recursive: true);
+      await directory.create(recursive: true);
+      return directory.path;
+    } catch (_) {
+      // Calls and messages still work. Files sent to us are refused.
+      return null;
+    }
+  }
+
+  /// Delete the copies that recording and picking leave in [directory].
+  ///
+  /// Only those: the system and Flutter keep things there as well.
+  @visibleForTesting
+  static Future<void> deleteSentFiles(Directory directory) async {
+    try {
+      await for (final entry in directory.list()) {
+        if (_sentFile.hasMatch(entry.path.split('/').last)) {
+          await entry.delete(recursive: true);
+        }
+      }
+    } on FileSystemException catch (error) {
+      debugPrint('leftover files: $error');
+    }
+  }
+
+  // Our recordings, then image_picker on iOS and Android, then the folders the
+  // pickers make on Android and the one iOS imports documents into.
+  static final _sentFile = RegExp(
+    r'^voice-|^image_picker_|^scaled_|^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|-Inbox$',
+  );
 
   // --- identity ---------------------------------------------------------
 
@@ -137,6 +185,18 @@ class AnvilApi {
   /// Message a peer directly.
   void sendDirectMessage(String peerId, String body) =>
       _send({'type': 'sendMessage', 'peerId': peerId, 'body': body});
+
+  /// Send a peer a file. It is read while it is being sent, so it has to stay
+  /// where it is.
+  void sendFile(String peerId, Attachment file) => _send({
+        'type': 'sendFile',
+        'peerId': peerId,
+        'path': file.path,
+        'name': file.name,
+        'kind': file.kind.name,
+        'durationMs': file.duration.inMilliseconds,
+        'waveform': file.waveform,
+      });
 
   /// Message everyone in a room.
   void sendRoomMessage(String roomId, String body) =>

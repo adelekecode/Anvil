@@ -4,7 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use zeroize::ZeroizeOnDrop;
 
-use crate::chat::MessageId;
+use crate::chat::{FileInfo, FileKind, MessageId};
 use crate::{CryptoError, ProtocolError, Result};
 
 const MAGIC: &[u8; 4] = b"CTL1";
@@ -44,6 +44,32 @@ pub enum AppControl {
     /// Application-level receipt for a chat message.
     ChatAck {
         /// Acknowledged id.
+        id: MessageId,
+    },
+    /// A file is about to follow, in order, as [`AppControl::FileChunk`]s.
+    FileOffer {
+        /// Sender-generated id of the message it belongs to.
+        id: MessageId,
+        /// What it is.
+        info: FileInfo,
+    },
+    /// The next piece of an offered file.
+    FileChunk {
+        /// Which file.
+        id: MessageId,
+        /// Its bytes.
+        data: Vec<u8>,
+    },
+    /// How much of a file has been stored. All of it means it was delivered.
+    FileAck {
+        /// Which file.
+        id: MessageId,
+        /// Bytes stored so far.
+        received: u64,
+    },
+    /// Either side gives up on a file.
+    FileCancel {
+        /// Which file.
         id: MessageId,
     },
     /// Present a human-entered room code to an authenticated nearby host.
@@ -202,6 +228,38 @@ fn encode(message: &AppControl) -> Result<Vec<u8>> {
             out.extend_from_slice(key);
             out.extend_from_slice(salt);
         }
+        AppControl::FileOffer { id, info } => {
+            let name = info.name.as_bytes();
+            let name_length = u8::try_from(name.len())
+                .map_err(|_| ProtocolError::Malformed("file name too long"))?;
+            out.push(10);
+            out.extend_from_slice(&id.0);
+            out.push(match info.kind {
+                FileKind::Voice => 1,
+                FileKind::Image => 2,
+                FileKind::Document => 3,
+            });
+            out.extend_from_slice(&info.size.to_be_bytes());
+            out.extend_from_slice(&info.duration_ms.to_be_bytes());
+            out.push(name_length);
+            out.extend_from_slice(name);
+            // Whatever is left is the waveform.
+            out.extend_from_slice(&info.waveform);
+        }
+        AppControl::FileChunk { id, data } => {
+            out.push(11);
+            out.extend_from_slice(&id.0);
+            out.extend_from_slice(data);
+        }
+        AppControl::FileAck { id, received } => {
+            out.push(12);
+            out.extend_from_slice(&id.0);
+            out.extend_from_slice(&received.to_be_bytes());
+        }
+        AppControl::FileCancel { id } => {
+            out.push(13);
+            out.extend_from_slice(&id.0);
+        }
     }
     Ok(out)
 }
@@ -259,8 +317,43 @@ fn decode(bytes: &[u8]) -> Result<AppControl> {
             let (key, salt) = decode_media_key(&bytes[9..]);
             AppControl::MediaKey { epoch, key, salt }
         }
+        10 if bytes.len() >= 27 => {
+            let kind = match bytes[13] {
+                1 => FileKind::Voice,
+                2 => FileKind::Image,
+                _ => FileKind::Document,
+            };
+            let size = u64::from_be_bytes(bytes[14..22].try_into().expect("checked length"));
+            let duration_ms = u32::from_be_bytes(bytes[22..26].try_into().expect("checked length"));
+            let (name, waveform) = bytes[27..]
+                .split_at_checked(bytes[26] as usize)
+                .ok_or(ProtocolError::Malformed("invalid file name length"))?;
+            let name = std::str::from_utf8(name)
+                .map_err(|_| ProtocolError::Malformed("file name is not UTF-8"))?
+                .to_owned();
+            let waveform = waveform.to_vec();
+            AppControl::FileOffer {
+                id: decode_id(bytes),
+                info: FileInfo { kind, name, size, duration_ms, waveform },
+            }
+        }
+        11 if bytes.len() > 13 => {
+            AppControl::FileChunk { id: decode_id(bytes), data: bytes[13..].to_vec() }
+        }
+        12 if bytes.len() == 21 => AppControl::FileAck {
+            id: decode_id(bytes),
+            received: u64::from_be_bytes(bytes[13..].try_into().expect("checked length")),
+        },
+        13 if bytes.len() == 13 => AppControl::FileCancel { id: decode_id(bytes) },
         _ => return Err(ProtocolError::Malformed("unknown application control").into()),
     })
+}
+
+/// The message id after the tag. The caller has already checked it is there.
+fn decode_id(bytes: &[u8]) -> MessageId {
+    let mut id = [0u8; 12];
+    id.copy_from_slice(&bytes[1..13]);
+    MessageId(id)
 }
 
 /// Split `key ‖ salt`. The caller has already checked that 44 bytes are there.
@@ -307,6 +400,46 @@ mod tests {
         ] {
             assert_eq!(decode(&encode(&message).unwrap()).unwrap(), message);
         }
+    }
+
+    #[test]
+    fn file_records_round_trip() {
+        let id = MessageId([3; 12]);
+        let info = FileInfo {
+            kind: FileKind::Voice,
+            name: "Né.m4a".into(),
+            size: 70_000,
+            duration_ms: 4_200,
+            waveform: vec![0, 128, 255],
+        };
+        let bare = FileInfo {
+            kind: FileKind::Document,
+            name: String::new(),
+            waveform: Vec::new(),
+            ..info.clone()
+        };
+        for message in [
+            AppControl::FileOffer { id, info },
+            AppControl::FileOffer { id, info: bare },
+            AppControl::FileChunk { id, data: vec![9; 16 * 1024] },
+            AppControl::FileAck { id, received: 70_000 },
+            AppControl::FileCancel { id },
+        ] {
+            assert_eq!(decode(&encode(&message).unwrap()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn truncated_file_records_are_malformed() {
+        for kind in 10..=13 {
+            for length in 1..13 {
+                assert!(decode(&vec![kind; length]).is_err());
+            }
+        }
+        // A name said to be longer than what is there.
+        let mut offer = vec![10; 27];
+        offer[26] = 1;
+        assert!(decode(&offer).is_err());
     }
 
     #[test]

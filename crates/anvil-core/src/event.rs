@@ -161,7 +161,17 @@ pub enum Event {
         message: Message,
     },
 
-    /// An outbound message's delivery state changed.
+    /// More of an attachment has been sent or received.
+    MessageProgress {
+        /// Which message.
+        id: MessageId,
+        /// Bytes so far.
+        done: u64,
+        /// Bytes in all.
+        total: u64,
+    },
+
+    /// A message's delivery state changed.
     MessageDelivery {
         /// Which message.
         id: MessageId,

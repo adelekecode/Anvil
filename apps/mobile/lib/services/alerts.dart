@@ -161,7 +161,7 @@ class Alerts {
       'id': message.id,
       'key': conversation.key,
       'title': conversation.isDirect ? sender : '$sender in a room',
-      'body': _preview(message.body),
+      'body': _preview(message.attachment?.summary ?? message.body),
     });
   }
 

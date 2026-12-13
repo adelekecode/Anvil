@@ -475,7 +475,7 @@ impl ServerCertVerifier for SkipServerVerification {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use anvil_core::chat::{Conversation, DeliveryState};
+    use anvil_core::chat::{Attachment, Conversation, DeliveryState, FileInfo, FileKind};
     use anvil_core::crypto::PublicIdentity;
     use anvil_core::discovery::{Advertisement, PeerAdvertisement};
     use anvil_core::peer::{CallEnded, CallState};
@@ -589,6 +589,7 @@ mod tests {
         identity: PublicIdentity,
         keychain: Keychain,
         engine: Option<std::thread::JoinHandle<()>>,
+        files: std::path::PathBuf,
     }
 
     impl Node {
@@ -616,8 +617,10 @@ mod tests {
             let quic = Arc::new(QuicTransport::preferring_port(port).expect("transport"));
             let port = quic.listen(PathKind::Lan).expect("listening");
             let sink = Arc::new(RecordingSink::new());
+            let files = std::env::temp_dir()
+                .join(format!("anvil-test-{}", anvil_core::chat::MessageId::generate().to_hex()));
             let (mut engine, handle) = Engine::new(
-                AnvilConfig::default(),
+                AnvilConfig { files_dir: Some(files.clone()), ..AnvilConfig::default() },
                 Arc::new(Phone(quic.clone(), keychain.clone())),
                 sink.clone(),
                 Arc::new(SystemClock::new()),
@@ -632,7 +635,7 @@ mod tests {
             }
             let identity = PublicIdentity::new(engine.profile().expect("profile").public_key);
             let engine = Some(std::thread::spawn(move || engine.run()));
-            Self { port, quic, sink, handle, identity, keychain, engine }
+            Self { port, quic, sink, handle, identity, keychain, engine, files }
         }
 
         fn discover(&self, other: &Self) {
@@ -652,6 +655,56 @@ mod tests {
                 conversation: Conversation::Direct(to.identity.peer_id()),
                 body: body.into(),
             });
+        }
+
+        /// Send a file of `size` unremarkable bytes, and say what they were.
+        fn send_file(&self, to: &Self, name: &str, size: usize) -> Vec<u8> {
+            let bytes: Vec<u8> = (0..size).map(|n| (n * 31 + n / 251) as u8).collect();
+            let source = self.files.join("outbox").join(name);
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(&source, &bytes).unwrap();
+            self.handle.send(Command::SendFile {
+                peer_id: to.identity.peer_id(),
+                source,
+                info: FileInfo {
+                    kind: FileKind::Document,
+                    name: name.into(),
+                    size: 0,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            });
+            bytes
+        }
+
+        /// Each file seen so far: its name, where it is, and how far it got.
+        fn files(events: &[Event]) -> Vec<(String, std::path::PathBuf, DeliveryState)> {
+            let mut files = Vec::new();
+            for event in events {
+                match event {
+                    Event::MessageReceived { message } => {
+                        if let Some(Attachment { info, path }) = &message.attachment {
+                            let (name, path) = (info.name.clone(), path.clone());
+                            files.push((message.id, (name, path, message.delivery)));
+                        }
+                    }
+                    Event::MessageDelivery { id, delivery } => {
+                        for (_, file) in files.iter_mut().filter(|(file, _)| file == id) {
+                            file.2 = *delivery;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            files.into_iter().map(|(_, file)| file).collect()
+        }
+
+        fn wait_for_files(&self, count: usize, state: DeliveryState) -> Vec<std::path::PathBuf> {
+            self.wait_for("files", |events| {
+                let files = Self::files(events);
+                files.len() == count && files.iter().all(|file| file.2 == state)
+            });
+            Self::files(&self.sink.events()).into_iter().map(|file| file.1).collect()
         }
 
         fn wait_for(&self, what: &str, wanted: impl Fn(&[Event]) -> bool) {
@@ -686,6 +739,8 @@ mod tests {
     impl Drop for Node {
         fn drop(&mut self) {
             self.handle.send(Command::Shutdown);
+            let _ = std::fs::remove_dir_all(&self.files);
+            let _ = std::fs::remove_file(&self.files);
         }
     }
 
@@ -900,6 +955,80 @@ mod tests {
                 matches!(event, Event::CallFinished { reason: CallEnded::Unreachable, .. })
             })
         });
+    }
+
+    #[test]
+    fn files_arrive_whole_in_both_directions_at_once() {
+        let (alice, bob) = connected_pair();
+        let sent = [
+            alice.send_file(&bob, "one.pdf", 3_000_001),
+            alice.send_file(&bob, "two.jpg", 16 * 1024),
+            alice.send_file(&bob, "three", 1),
+        ];
+        let reply = bob.send_file(&alice, "reply.m4a", 500_000);
+
+        // Alice and Bob each end up with all four: what they sent and received.
+        let at_alice = alice.wait_for_files(4, DeliveryState::Delivered);
+        let at_bob = bob.wait_for_files(4, DeliveryState::Delivered);
+        let stored = |paths: &[std::path::PathBuf], node: &Node| -> Vec<Vec<u8>> {
+            paths
+                .iter()
+                .filter(|path| path.parent() == Some(node.files.as_path()))
+                .map(|path| std::fs::read(path).unwrap())
+                .collect()
+        };
+        assert!(stored(&at_bob, &bob) == sent, "Bob has something else");
+        assert!(stored(&at_alice, &alice) == [reply], "Alice has something else");
+    }
+
+    /// Records are delivered strictly in order, so a file sent in one go would
+    /// hold up everything said after it.
+    #[test]
+    fn a_message_does_not_wait_for_a_large_file() {
+        let (alice, bob) = connected_pair();
+        alice.send_file(&bob, "film.mov", 30_000_000);
+        alice.say(&bob, "look at this");
+        bob.wait_for("message", |events| {
+            events.iter().any(|event| {
+                matches!(event, Event::MessageReceived { message } if message.body == "look at this")
+            })
+        });
+        assert_eq!(Node::files(&bob.sink.events())[0].2, DeliveryState::Pending);
+        assert!(bob.sink.events().len() < 40, "progress is reported sparingly");
+        bob.wait_for_files(1, DeliveryState::Delivered);
+        alice.wait_for_files(1, DeliveryState::Delivered);
+    }
+
+    #[test]
+    fn a_file_cut_off_halfway_is_reported_by_both_and_not_kept() {
+        let (alice, bob) = connected_pair();
+        alice.send_file(&bob, "film.mov", 60_000_000);
+        bob.wait_for("progress", |events| {
+            events.iter().any(|event| matches!(event, Event::MessageProgress { .. }))
+        });
+        for link in bob.quic.links.lock().unwrap().open.values() {
+            link.connection.close(0u32.into(), b"out of range");
+        }
+        alice.wait_for_files(1, DeliveryState::Undeliverable);
+        let partial = bob.wait_for_files(1, DeliveryState::Undeliverable);
+        assert!(!partial[0].exists(), "half a film was kept");
+
+        // And the next one is unaffected, once they are back in touch.
+        assert_talking(&alice, &bob);
+        alice.send_file(&bob, "small.txt", 10);
+        bob.wait_for("the next file", |events| {
+            Node::files(events).last().is_some_and(|file| file.2 == DeliveryState::Delivered)
+        });
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_stored_is_refused_without_harming_the_link() {
+        let (alice, bob) = connected_pair();
+        std::fs::write(&bob.files, b"not a directory").unwrap();
+        alice.send_file(&bob, "notes.txt", 400_000);
+        alice.wait_for_files(1, DeliveryState::Undeliverable);
+        assert!(Node::files(&bob.sink.events()).is_empty());
+        assert_talking(&alice, &bob);
     }
 
     /// When the other phone goes, saying "sent" would be a lie.
