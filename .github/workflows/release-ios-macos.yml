@@ -291,18 +291,52 @@ jobs:
           workspaces: ". -> target"
           cache-on-failure: true
 
-      # The bundled Opus is built with Autoconf (see opus_cc_wrapper.sh). The
-      # hosted images normally have these; install only what is missing.
-      - name: Make sure the Opus build tools exist
+      # The bundled Opus is built with Autoconf (see opus_cc_wrapper.sh), and
+      # its configure.ac uses AM_PROG_LIBTOOL, whose macro lives in GNU
+      # libtool's libtool.m4. Do NOT test for these with `command -v libtool`:
+      # macOS ships Apple's own /usr/bin/libtool, a different tool that has no
+      # autoconf macros, so that check passes on a runner with no GNU libtool.
+      # That is what failed the first run ("undefined or overquoted macro:
+      # AM_PROG_LIBTOOL"). Homebrew skips formulae that are already installed.
+      - name: Install the Opus build tools (GNU autotools)
         run: |
-          missing=()
-          for tool in autoconf automake libtool cmake; do
-            command -v "$tool" > /dev/null 2>&1 || command -v "g$tool" > /dev/null 2>&1 || missing+=("$tool")
+          brew install autoconf automake libtool
+          command -v cmake > /dev/null 2>&1 || brew install cmake
+
+      # Fails here, in seconds, if autoreconf still cannot see libtool's
+      # macros, instead of after the Rust build has started inside Xcode. It
+      # runs autoreconf on a tiny project that uses the same two macros as
+      # Opus (AM_INIT_AUTOMAKE and AM_PROG_LIBTOOL).
+      - name: Check that autoreconf can find the libtool macros
+        run: |
+          set -euo pipefail
+
+          prefix="$(brew --prefix)"
+          for tool in autoreconf aclocal glibtoolize; do
+            command -v "$tool" > /dev/null \
+              || { echo "::error::'${tool}' is not on PATH after installing autoconf, automake and libtool."; exit 1; }
           done
-          if [[ "${#missing[@]}" -gt 0 ]]; then
-            echo "Installing: ${missing[*]}"
-            brew install "${missing[@]}"
+          test -f "$prefix/share/aclocal/libtool.m4" \
+            || { echo "::error::GNU libtool's libtool.m4 is missing from $prefix/share/aclocal."; exit 1; }
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/m4"
+          cat > "$work/configure.ac" <<'EOF'
+          AC_INIT([probe], [1.0])
+          AC_CONFIG_MACRO_DIR([m4])
+          AM_INIT_AUTOMAKE([foreign])
+          AM_PROG_LIBTOOL
+          AC_CONFIG_FILES([Makefile])
+          AC_OUTPUT
+          EOF
+          : > "$work/Makefile.am"
+
+          if ! (cd "$work" && autoreconf -fi); then
+            echo "::error::autoreconf cannot expand AM_PROG_LIBTOOL, so the Opus build would fail. aclocal looks in: $(aclocal --print-ac-dir)"
+            exit 1
           fi
+          echo "autoreconf found the libtool macros."
 
       # Apple requires uploads from April 2027 to be built with the iOS 27 SDK
       # (Xcode 27) or newer (App Store Connect warning 90725). Pinned to the
