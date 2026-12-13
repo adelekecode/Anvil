@@ -3,4 +3,9 @@
 // Read by build_rust.sh as well as the linker, so both always agree.
 ANVIL_RUST_TARGET = aarch64-apple-ios
 ANVIL_RUST_TARGET[sdk=iphonesimulator*] = aarch64-apple-ios-sim
-OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/../../../target/$(ANVIL_RUST_TARGET)/release/libanvil_ffi.a"
+// Dart finds these by name while running, so the linker sees no use of them and
+// would drop the whole engine. Keep in step with lib/services/anvil_bindings.dart.
+OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/../../../target/$(ANVIL_RUST_TARGET)/release/libanvil_ffi.a" -Wl,-u,_anvil_init -Wl,-u,_anvil_command -Wl,-u,_anvil_next_event -Wl,-u,_anvil_free_string -Wl,-u,_anvil_shutdown -Wl,-u,_anvil_protocol_version
+// App Store and TestFlight archives are stripped afterwards, which by default
+// removes those names again.
+STRIP_STYLE = non-global
