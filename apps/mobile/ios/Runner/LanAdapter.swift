@@ -37,6 +37,7 @@ final class LanAdapter: NSObject, NetServiceDelegate {
     private var services: [String: NWEndpoint] = [:]
     private var resolvers: [String: NetService] = [:]
     private var pendingPayloads: [String: Data] = [:]
+    private var refresh: DispatchSourceTimer?
 
     init(emit: @escaping (PlatformEvent) -> Void) {
         self.emit = emit
@@ -95,9 +96,23 @@ final class LanAdapter: NSObject, NetServiceDelegate {
         }
         self.browser = browser
         browser.start(queue: queue)
+
+        // Bonjour reports changes, and someone whose link broke has usually not
+        // changed. Without asking again they are never reported a second time,
+        // and their address may be different by now.
+        let refresh = DispatchSource.makeTimerSource(queue: queue)
+        refresh.schedule(deadline: .now() + Self.refreshInterval, repeating: Self.refreshInterval)
+        refresh.setEventHandler { [weak self] in
+            guard let self else { return }
+            for (handle, endpoint) in self.services { self.resolve(endpoint, handle: handle) }
+        }
+        self.refresh = refresh
+        refresh.resume()
     }
 
     func stopDiscovery() {
+        refresh?.cancel()
+        refresh = nil
         browser?.cancel()
         browser = nil
         let handles = Array(services.keys)
@@ -152,7 +167,11 @@ final class LanAdapter: NSObject, NetServiceDelegate {
         let handle = Self.handle(for: result.endpoint)
         services[handle] = result.endpoint
         pendingPayloads[handle] = payload
-        guard case let .service(name, type, domain, _) = result.endpoint else { return }
+        resolve(result.endpoint, handle: handle)
+    }
+
+    private func resolve(_ endpoint: NWEndpoint, handle: String) {
+        guard case let .service(name, type, domain, _) = endpoint else { return }
         // NetService reports through the run loop of the thread that creates it.
         // This is a dispatch queue, whose threads do not run one, so a resolver
         // made here never answers and the peer is silently never reported.
@@ -190,6 +209,8 @@ final class LanAdapter: NSObject, NetServiceDelegate {
 
     private static let serviceType = "_anvil._udp"
     private static let txtKey = "anvil"
+    /// Comfortably inside the 30 seconds after which the engine drops someone.
+    private static let refreshInterval: TimeInterval = 10
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         let handle = Self.handle(name: sender.name, type: sender.type, domain: sender.domain)

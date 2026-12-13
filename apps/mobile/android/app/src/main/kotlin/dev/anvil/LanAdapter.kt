@@ -7,6 +7,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import java.util.UUID
@@ -73,6 +75,28 @@ class LanAdapter(
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val visibleHandles = mutableSetOf<String>()
+
+    /** Everyone NSD can see, and those waiting for their address to be looked up. */
+    private val found = mutableMapOf<String, NsdServiceInfo>()
+    private val unresolved = ArrayDeque<NsdServiceInfo>()
+    private var resolving = false
+    private val handler = Handler(Looper.getMainLooper())
+
+    // NSD reports changes, and someone whose link broke has usually not changed.
+    // Without asking again they are never reported a second time, and their
+    // address may be different by now.
+    private val refresh = object : Runnable {
+        override fun run() {
+            synchronized(found) {
+                unresolved.clear()
+                unresolved.addAll(found.values)
+                // In case a lookup was never answered.
+                resolving = false
+            }
+            resolveNext()
+            handler.postDelayed(this, REFRESH_INTERVAL_MS)
+        }
+    }
     private val serviceName = "Anvil-${UUID.randomUUID().toString().take(8)}"
     @Volatile private var advertisedPayload: ByteArray? = null
     @Volatile private var port: Int? = null
@@ -104,10 +128,15 @@ class LanAdapter(
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.startsWith(SERVICE_TYPE.removeSuffix("."))) return
                 if (service.serviceName == serviceName) return
-                resolve(service)
+                synchronized(found) {
+                    found[service.serviceName] = service
+                    unresolved.add(service)
+                }
+                resolveNext()
             }
 
             override fun onServiceLost(service: NsdServiceInfo) {
+                synchronized(found) { found.remove(service.serviceName) }
                 synchronized(visibleHandles) { visibleHandles.remove(service.serviceName) }
                 emit(PlatformEvent.PeerAdvertisementLost("lan", service.serviceName))
             }
@@ -128,6 +157,7 @@ class LanAdapter(
         discoveryListener = listener
         try {
             nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            handler.postDelayed(refresh, REFRESH_INTERVAL_MS)
         } catch (error: RuntimeException) {
             discoveryListener = null
             releaseMulticastLock()
@@ -137,6 +167,12 @@ class LanAdapter(
     }
 
     fun stopDiscovery() {
+        handler.removeCallbacks(refresh)
+        synchronized(found) {
+            found.clear()
+            unresolved.clear()
+            resolving = false
+        }
         val listener = discoveryListener ?: return
         discoveryListener = null
         try {
@@ -229,6 +265,22 @@ class LanAdapter(
 
     fun listen(): String = "0.0.0.0:${port ?: 0}"
 
+    /** One at a time: older Android versions refuse a second lookup outright. */
+    private fun resolveNext() {
+        val next = synchronized(found) {
+            if (resolving) return
+            val service = unresolved.removeFirstOrNull() ?: return
+            resolving = true
+            service
+        }
+        resolve(next)
+    }
+
+    private fun resolved() {
+        synchronized(found) { resolving = false }
+        resolveNext()
+    }
+
     @Suppress("DEPRECATION")
     private fun resolve(service: NsdServiceInfo) {
         nsd.resolveService(
@@ -236,9 +288,11 @@ class LanAdapter(
             object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     Log.d(TAG, "Could not resolve ${serviceInfo.serviceName}: $errorCode")
+                    resolved()
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    resolved()
                     val encodedPayload = serviceInfo.attributes[TXT_KEY] ?: return
                     val payload = try {
                         Base64.decode(encodedPayload.toString(Charsets.UTF_8), Base64.NO_WRAP)
@@ -275,5 +329,8 @@ class LanAdapter(
         const val SERVICE_TYPE = "_anvil._udp."
         const val TXT_KEY = "anvil"
         const val MAX_TXT_VALUE_BYTES = 255
+
+        /** Comfortably inside the 30 seconds after which the engine drops someone. */
+        const val REFRESH_INTERVAL_MS = 10_000L
     }
 }
