@@ -26,7 +26,7 @@
 #   IOS_PROVISIONING_PROFILE_BASE64    base64 of the .mobileprovision
 #   APPLE_TEAM_ID                      10-character Apple Developer Team ID
 #   IOS_BUNDLE_ID                      required, the bundle id the profile must
-#                                      be for (com.adeleke.anvil.mobile; the workflow
+#                                      be for (com.adeleke.anvil; the workflow
 #                                      sets it, so there is no default)
 #   IOS_PROFILE_SECRET_NAME            optional, defaults to
 #                                      IOS_PROVISIONING_PROFILE_BASE64. It is

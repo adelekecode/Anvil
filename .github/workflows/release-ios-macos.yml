@@ -1,6 +1,6 @@
 name: iOS Release (macOS runner, TestFlight)
 
-# Builds a signed production IPA of Anvil (bundle id com.adeleke.anvil.mobile,
+# Builds a signed production IPA of Anvil (bundle id com.adeleke.anvil,
 # plus its Live Activity extension) with Flutter and Xcode on a GitHub-hosted
 # macOS runner, and uploads it to App Store Connect so it appears in TestFlight.
 #
@@ -15,8 +15,8 @@ name: iOS Release (macOS runner, TestFlight)
 # highest build number App Store Connect already has, plus one.
 #
 # Anvil has TWO signed targets, so two App Store provisioning profiles:
-#   Runner       com.adeleke.anvil.mobile         IOS_PROVISIONING_PROFILE_BASE64
-#   AnvilIsland  com.adeleke.anvil.mobile.island  IOS_ISLAND_PROVISIONING_PROFILE_BASE64
+#   Runner       com.adeleke.anvil         IOS_PROVISIONING_PROFILE_BASE64
+#   AnvilIsland  com.adeleke.anvil.island  IOS_ISLAND_PROVISIONING_PROFILE_BASE64
 #
 # Setup (certificate, profiles, API key, secrets) is in
 # prod-setup/anvil-apple-production-guide.md. macOS minutes bill at 10x on
@@ -44,8 +44,8 @@ permissions:
 env:
   # Must equal the bundle id on the App Store Connect record and in
   # apps/mobile/ios/Runner.xcodeproj. The preflight compares them.
-  IOS_BUNDLE_ID: com.adeleke.anvil.mobile
-  IOS_ISLAND_BUNDLE_ID: com.adeleke.anvil.mobile.island
+  IOS_BUNDLE_ID: com.adeleke.anvil
+  IOS_ISLAND_BUNDLE_ID: com.adeleke.anvil.island
 
 jobs:
   # Runs on every dispatch and always precedes the real build. Deliberately

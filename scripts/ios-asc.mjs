@@ -28,7 +28,7 @@
 //   ASC_KEY_P8      required — the .p8 private key, as raw PEM or base64 of it
 //   ASC_APP_ID      required — the app's numeric Apple ID
 //   IOS_BUNDLE_ID   required — the bundle id the app must have
-//                   (com.adeleke.anvil.mobile). The release workflow sets it, so
+//                   (com.adeleke.anvil). The release workflow sets it, so
 //                   there is deliberately no default.
 //   RELEASE_VERSION required by check-version only — the marketing version
 //                   (CFBundleShortVersionString) about to be built.
