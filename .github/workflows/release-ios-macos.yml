@@ -1,0 +1,777 @@
+name: iOS Release (macOS runner, TestFlight)
+
+# Builds a signed production IPA of Anvil (bundle id com.adeleke.anvil,
+# plus its Live Activity extension) with Flutter and Xcode on a GitHub-hosted
+# macOS runner, and uploads it to App Store Connect so it appears in TestFlight.
+#
+# Dispatch only, with one switch. `preflight_only` is ticked by default: the run
+# only validates secrets, signing material and App Store Connect access. Untick
+# it for a real release: it builds the IPA and uploads it to TestFlight. A real
+# release runs from `main` and ships whatever is on main at that moment, so a
+# preflight should come before every real one.
+#
+# The marketing version comes from `version:` in apps/mobile/pubspec.yaml (the
+# part before the `+`). The build number is NOT taken from pubspec: it is the
+# highest build number App Store Connect already has, plus one.
+#
+# Anvil has TWO signed targets, so two App Store provisioning profiles:
+#   Runner       com.adeleke.anvil         IOS_PROVISIONING_PROFILE_BASE64
+#   AnvilIsland  com.adeleke.anvil.island  IOS_ISLAND_PROVISIONING_PROFILE_BASE64
+#
+# Setup (certificate, profiles, API key, secrets) is in
+# prod-setup/anvil-apple-production-guide.md. macOS minutes bill at 10x on
+# private repositories, which is why the preflight job runs on ubuntu and a
+# real build only starts once it has passed.
+on:
+  workflow_dispatch:
+    inputs:
+      preflight_only:
+        description: "Checked: only validate secrets, signing and App Store Connect access. Unchecked: build the IPA and upload it to TestFlight (main only)"
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  # Both jobs read App Store Connect's highest build number and the release
+  # job uploads against it, so two runs must never overlap.
+  group: ios-release
+  # Never cancel after a run may have uploaded to App Store Connect.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Must equal the bundle id on the App Store Connect record and in
+  # apps/mobile/ios/Runner.xcodeproj. The preflight compares them.
+  IOS_BUNDLE_ID: com.adeleke.anvil
+  IOS_ISLAND_BUNDLE_ID: com.adeleke.anvil.island
+
+jobs:
+  # Runs on every dispatch and always precedes the real build. Deliberately
+  # cheap and on ubuntu (no macOS minutes, no Xcode, no Flutter, no Rust), so a
+  # credential problem surfaces in about a minute instead of partway into a
+  # long macOS build.
+  preflight:
+    name: "Preflight: secrets, signing, App Store Connect"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    outputs:
+      next_build_number: ${{ steps.asc_build.outputs.next_build_number }}
+      version: ${{ steps.app_version.outputs.version }}
+
+    steps:
+      # A real release (preflight_only unchecked) is restricted to main. A
+      # preflight_only dispatch may run from any branch since it builds and
+      # uploads nothing. `release` needs this job, so failing here is a loud
+      # stop rather than a silent skip.
+      - name: Restrict real releases to the main branch
+        if: ${{ inputs.preflight_only != true }}
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF" != "refs/heads/main" ]]; then
+            echo "::error::A real release (preflight_only unchecked) can only be dispatched from the main branch. This run was dispatched from '${REF_NAME}'. Re-run with main selected, or check preflight_only to just validate secrets/signing from here."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+
+      - name: Validate required release secrets and variables
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          IOS_DISTRIBUTION_CERT_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_ISLAND_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ISLAND_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+        run: |
+          missing=0
+          required_vars=(
+            ASC_KEY_ID
+            ASC_ISSUER_ID
+            ASC_KEY_P8
+            IOS_DISTRIBUTION_CERT_BASE64
+            IOS_DISTRIBUTION_CERT_PASSWORD
+            IOS_PROVISIONING_PROFILE_BASE64
+            IOS_ISLAND_PROVISIONING_PROFILE_BASE64
+            APPLE_TEAM_ID
+            ASC_APP_ID
+          )
+
+          for name in "${required_vars[@]}"; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing GitHub Actions secret or variable: ${name}"
+              missing=1
+            fi
+          done
+
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+          if [[ ! "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::APPLE_TEAM_ID must be the 10-character Team ID from developer.apple.com > Membership details."
+            exit 1
+          fi
+
+          if [[ ! "$ASC_APP_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::ASC_APP_ID must be the app's numeric Apple ID (App Store Connect > App > App Information), not its bundle id."
+            exit 1
+          fi
+
+      # Certificate and provisioning profiles are checked here, on Linux, with
+      # openssl and python3, so an expired or mismatched pair fails before any
+      # macOS minutes are spent. Anvil has no push notifications (local alerts,
+      # CallKit and a Live Activity only), so --require-push is not used.
+      - name: Verify distribution certificate and app provisioning profile
+        env:
+          IOS_DISTRIBUTION_CERT_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_PROFILE_SECRET_NAME: IOS_PROVISIONING_PROFILE_BASE64
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bash scripts/ios-verify-signing.sh
+
+      - name: Verify Live Activity extension provisioning profile
+        env:
+          IOS_DISTRIBUTION_CERT_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ISLAND_PROVISIONING_PROFILE_BASE64 }}
+          IOS_PROFILE_SECRET_NAME: IOS_ISLAND_PROVISIONING_PROFILE_BASE64
+          IOS_BUNDLE_ID: ${{ env.IOS_ISLAND_BUNDLE_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bash scripts/ios-verify-signing.sh
+
+      # scripts/ios-asc.mjs uses only Node built-ins, so there is no npm ci
+      # here and therefore nothing worth caching.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      # The version comes from pubspec.yaml, the same place the app reads it.
+      # The bundle ids in the Xcode project must agree with this workflow, or
+      # the build would sign and upload under the wrong identity.
+      - name: Read version from pubspec.yaml and check bundle ids
+        id: app_version
+        run: |
+          version="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?[[:space:]]*$/\1/p' apps/mobile/pubspec.yaml | head -n 1)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::apps/mobile/pubspec.yaml must have a 'version: X.Y.Z+N' line (could not read one)."
+            exit 1
+          fi
+          echo "pubspec.yaml: version ${version}"
+
+          pbxproj="apps/mobile/ios/Runner.xcodeproj/project.pbxproj"
+          for id in "$IOS_BUNDLE_ID" "$IOS_ISLAND_BUNDLE_ID"; do
+            if ! grep -qF "PRODUCT_BUNDLE_IDENTIFIER = ${id};" "$pbxproj"; then
+              echo "::error::${pbxproj} does not build bundle id '${id}'. Make the Xcode project and this workflow (IOS_BUNDLE_ID, IOS_ISLAND_BUNDLE_ID) match the App Store Connect record."
+              exit 1
+            fi
+          done
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Read-only App Store Connect calls, so an auth/permission break (or a
+      # wrong ASC_APP_ID) surfaces before the real build.
+      - name: Check App Store Connect access and app
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+          ASC_APP_ID_LABEL: ASC_APP_ID
+        run: node scripts/ios-asc.mjs check-app
+
+      # Apple closes a version's release train once it is approved or live, and
+      # then rejects any upload for that version or a lower one ("Invalid
+      # Pre-Release Train", 90186 / 90062). Catch that here, in about a
+      # minute, rather than after a long macOS build and an upload.
+      - name: Check that the version is open for upload
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+          ASC_APP_ID_LABEL: ASC_APP_ID
+          RELEASE_VERSION: ${{ steps.app_version.outputs.version }}
+        run: node scripts/ios-asc.mjs check-version
+
+      # App Store Connect is the only durable record of uploaded build numbers,
+      # so the next number is always derived from it.
+      - name: Get next iOS build number
+        id: asc_build
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_APP_ID: ${{ vars.ASC_APP_ID }}
+          ASC_APP_ID_LABEL: ASC_APP_ID
+          RELEASE_VERSION: ${{ steps.app_version.outputs.version }}
+        run: |
+          highest="$(node scripts/ios-asc.mjs highest-build-number)"
+
+          if [[ ! "$highest" =~ ^[0-9]+$ ]]; then
+            echo "::error::Expected an integer build number from App Store Connect, got '${highest}'."
+            exit 1
+          fi
+
+          next=$((highest + 1))
+          echo "Highest existing App Store Connect build number for ${IOS_BUNDLE_ID}: ${highest}"
+          echo "This release will be build ${next}."
+          echo "next_build_number=${next}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### iOS preflight: Anvil"
+            echo
+            echo "- Bundle id: \`${IOS_BUNDLE_ID}\` (extension \`${IOS_ISLAND_BUNDLE_ID}\`)"
+            echo "- Version from pubspec.yaml: \`${RELEASE_VERSION}\`"
+            echo "- Highest App Store Connect build number: \`${highest}\`"
+            echo "- Next build number: \`${next}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: "Release build: iOS (macOS)"
+    needs: [preflight]
+    # `needs: [preflight]` already enforces the branch (that job fails loudly
+    # and stops this one); the ref check here is defence in depth.
+    if: ${{ inputs.preflight_only != true && github.ref == 'refs/heads/main' }}
+    # The Xcode 27 image, not macos-26: GitHub names these images by Xcode
+    # major, and macos-26 tops out at Xcode 26.6 (iOS 26.5 SDK), which App
+    # Store Connect flags with warning 90725 and rejects from April 2027. This
+    # label is the one stem-mobile and sher-mobile use; if it is not available
+    # to this repository the job will wait in the queue, so check it on the
+    # first run.
+    runs-on: xcode-27
+    # The Rust engine (QUIC, Opus, crypto) is compiled from source inside the
+    # Xcode build, so a cold run is slow. Later runs reuse the cargo cache.
+    timeout-minutes: 120
+
+    env:
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # Same branch rule as the preflight, enforced once more inside the build.
+      - name: Refuse to build from anywhere but main
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Release builds run from main only (this run is on '${GITHUB_REF_NAME}')."
+            exit 1
+          fi
+
+      # pubspec.lock is gitignored in this repo, so dependency versions float
+      # to whatever `flutter pub get` resolves. Pin a Flutter version here once
+      # you know a good one (flutter-version: "3.x.y") to make builds repeatable.
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # build_rust.sh (an Xcode build phase) calls `cargo`, found on PATH or in
+      # ~/.cargo/bin. Only the device target is needed for a release archive.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          cargo --version
+          rustc --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: true
+
+      # The bundled Opus is built with Autoconf (see opus_cc_wrapper.sh), and
+      # its configure.ac uses AM_PROG_LIBTOOL, whose macro lives in GNU
+      # libtool's libtool.m4. Do NOT test for these with `command -v libtool`:
+      # macOS ships Apple's own /usr/bin/libtool, a different tool that has no
+      # autoconf macros, so that check passes on a runner with no GNU libtool.
+      # That is what failed the first run ("undefined or overquoted macro:
+      # AM_PROG_LIBTOOL"). Homebrew skips formulae that are already installed.
+      - name: Install the Opus build tools (GNU autotools)
+        run: |
+          brew install autoconf automake libtool
+          command -v cmake > /dev/null 2>&1 || brew install cmake
+
+      # Fails here, in seconds, if autoreconf still cannot see libtool's
+      # macros, instead of after the Rust build has started inside Xcode. It
+      # runs autoreconf on a tiny project that uses the same two macros as
+      # Opus (AM_INIT_AUTOMAKE and AM_PROG_LIBTOOL).
+      - name: Check that autoreconf can find the libtool macros
+        run: |
+          set -euo pipefail
+
+          prefix="$(brew --prefix)"
+          for tool in autoreconf aclocal glibtoolize; do
+            command -v "$tool" > /dev/null \
+              || { echo "::error::'${tool}' is not on PATH after installing autoconf, automake and libtool."; exit 1; }
+          done
+          test -f "$prefix/share/aclocal/libtool.m4" \
+            || { echo "::error::GNU libtool's libtool.m4 is missing from $prefix/share/aclocal."; exit 1; }
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/m4"
+          cat > "$work/configure.ac" <<'EOF'
+          AC_INIT([probe], [1.0])
+          AC_CONFIG_MACRO_DIR([m4])
+          AM_INIT_AUTOMAKE([foreign])
+          AM_PROG_LIBTOOL
+          AC_CONFIG_FILES([Makefile])
+          AC_OUTPUT
+          EOF
+          : > "$work/Makefile.am"
+
+          if ! (cd "$work" && autoreconf -fi); then
+            echo "::error::autoreconf cannot expand AM_PROG_LIBTOOL, so the Opus build would fail. aclocal looks in: $(aclocal --print-ac-dir)"
+            exit 1
+          fi
+          echo "autoreconf found the libtool macros."
+
+      # Apple requires uploads from April 2027 to be built with the iOS 27 SDK
+      # (Xcode 27) or newer (App Store Connect warning 90725). Pinned to the
+      # major so the SDK cannot silently fall back to an older Xcode.
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27"
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          flutter --version
+          pod --version || true
+
+      - name: Require the iOS 27 SDK or newer
+        run: |
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [[ "${sdk_version%%.*}" -lt 27 ]]; then
+            echo "::error::Built with the iOS ${sdk_version} SDK. App Store Connect requires the iOS 27 SDK or later from April 2027 (warning 90725). Check that runs-on is the xcode-27 image."
+            exit 1
+          fi
+
+      # The user-facing version is the one in pubspec.yaml and ends up in
+      # CFBundleShortVersionString. The build number comes from App Store
+      # Connect, not from the repository.
+      - name: Resolve release version
+        id: version
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.next_build_number }}
+        run: |
+          version_name="$RELEASE_VERSION"
+          build_number="$BUILD_NUMBER"
+
+          if [[ ! "$version_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The preflight job did not provide a valid version (got '${version_name}')."
+            exit 1
+          fi
+
+          if [[ ! "$build_number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::The preflight job did not provide a valid build number (got '${build_number}')."
+            exit 1
+          fi
+
+          echo "Building v${version_name} (build ${build_number})"
+          echo "version_name=${version_name}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${build_number}" >> "$GITHUB_OUTPUT"
+
+      # A throwaway keychain keeps the signing key off the runner's login
+      # keychain and lets the cleanup step remove everything in one command.
+      # Both profiles (app and Live Activity extension) are installed by UUID.
+      - name: Install certificate and provisioning profiles
+        id: signing
+        env:
+          IOS_DISTRIBUTION_CERT_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_ISLAND_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_ISLAND_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          keychain_path="$RUNNER_TEMP/anvil-signing.keychain-db"
+          keychain_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$keychain_password"
+          # Recorded first so the cleanup step can find it even if a later
+          # command in this step fails.
+          echo "ANVIL_KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          # Never auto-lock mid-build: 21600 s = 6 hours, longer than the job.
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+
+          # Put the new keychain first in the user search list, keeping the
+          # existing ones, so codesign finds the identity.
+          existing_keychains="$(security list-keychains -d user | tr -d '"' | xargs)"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain_path" $existing_keychains
+
+          p12_path="$RUNNER_TEMP/anvil-distribution.p12"
+          printf '%s' "$IOS_DISTRIBUTION_CERT_BASE64" | tr -d '[:space:]' | base64 --decode > "$p12_path"
+          security import "$p12_path" -k "$keychain_path" \
+            -P "$IOS_DISTRIBUTION_CERT_PASSWORD" \
+            -t cert -f pkcs12 -T /usr/bin/codesign
+          rm -f "$p12_path"
+
+          # Without this, codesign blocks on a GUI "allow access" prompt that
+          # no one can answer on a runner.
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain_path" > /dev/null
+
+          # Captured first: grep -q exiting early would SIGPIPE a direct pipe
+          # and trip pipefail.
+          identities="$(security find-identity -v -p codesigning "$keychain_path")"
+          echo "Code signing identities in the temporary keychain:"
+          echo "$identities"
+          if ! grep -Eq "Apple Distribution|iPhone Distribution" <<< "$identities"; then
+            echo "::error::No valid distribution signing identity was imported from IOS_DISTRIBUTION_CERT_BASE64."
+            exit 1
+          fi
+
+          # Provisioning profiles are looked up by UUID in this directory.
+          profiles_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+
+          profile_paths=""
+          install_profile() {
+            # $1 = label (app or island), $2 = base64 contents
+            local label="$1" b64="$2"
+            local tmp="$RUNNER_TEMP/anvil-${label}.mobileprovision"
+            local plist="$RUNNER_TEMP/anvil-${label}.plist"
+            printf '%s' "$b64" | tr -d '[:space:]' | base64 --decode > "$tmp"
+            security cms -D -i "$tmp" > "$plist"
+            local uuid name
+            uuid="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$plist")"
+            name="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$plist")"
+            cp "$tmp" "$profiles_dir/$uuid.mobileprovision"
+            rm -f "$tmp" "$plist"
+            echo "Installed ${label} provisioning profile '$name' ($uuid)"
+            echo "${label}_profile_name=$name" >> "$GITHUB_OUTPUT"
+            profile_paths="${profile_paths}${profiles_dir}/${uuid}.mobileprovision;"
+          }
+
+          install_profile app "$IOS_PROVISIONING_PROFILE_BASE64"
+          install_profile island "$IOS_ISLAND_PROVISIONING_PROFILE_BASE64"
+          # Recorded for the cleanup step (';' separated: the path has spaces).
+          echo "ANVIL_PROFILE_PATHS=${profile_paths}" >> "$GITHUB_ENV"
+
+      # The altool step and the Discord notice use Node, so do not rely on the
+      # image's copy.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Fetch Dart dependencies
+        working-directory: apps/mobile
+        run: flutter pub get
+
+      # Manual signing is written into the two app targets only, each with its
+      # own profile. Passing CODE_SIGN_IDENTITY/PROVISIONING_PROFILE_SPECIFIER
+      # to xcodebuild on the command line would apply to every target,
+      # including the CocoaPods resource-bundle targets, which cannot take a
+      # provisioning profile and then fail to build. The project is committed
+      # with Automatic signing for development; this edit happens on the
+      # runner's checkout only.
+      - name: Configure manual code signing for the app and the extension
+        env:
+          XCODE_PROJECT: apps/mobile/ios/Runner.xcodeproj
+          APP_PROFILE_NAME: ${{ steps.signing.outputs.app_profile_name }}
+          ISLAND_PROFILE_NAME: ${{ steps.signing.outputs.island_profile_name }}
+        run: |
+          set -euo pipefail
+
+          # The xcodeproj gem ships with CocoaPods. If the default Ruby cannot
+          # see it, look in the Homebrew CocoaPods install before giving up.
+          if ! ruby -rxcodeproj -e '' 2> /dev/null; then
+            cocoapods_libexec="$(brew --prefix cocoapods 2> /dev/null)/libexec"
+            if [[ -d "$cocoapods_libexec" ]]; then
+              gem_path="$(gem env gempath)"
+              export GEM_PATH="$cocoapods_libexec:$gem_path"
+            fi
+          fi
+          ruby -rxcodeproj -e '' \
+            || { echo "::error::The xcodeproj Ruby gem is not available on this runner."; exit 1; }
+
+          ruby <<'RUBY'
+          require "xcodeproj"
+
+          project = Xcodeproj::Project.open(ENV.fetch("XCODE_PROJECT"))
+
+          profiles = {
+            ENV.fetch("IOS_BUNDLE_ID") => ENV.fetch("APP_PROFILE_NAME"),
+            ENV.fetch("IOS_ISLAND_BUNDLE_ID") => ENV.fetch("ISLAND_PROFILE_NAME"),
+          }
+
+          signed = project.native_targets.select do |target|
+            ["com.apple.product-type.application", "com.apple.product-type.app-extension"].include?(target.product_type)
+          end
+          abort "Expected 2 signed targets (app + extension), found: #{signed.map(&:name).inspect}" unless signed.size == 2
+
+          configured = []
+          signed.each do |target|
+            release = target.build_configurations.find { |config| config.name == "Release" }
+            abort "Target #{target.name} has no Release configuration" unless release
+
+            settings = release.build_settings
+            bundle_id = settings["PRODUCT_BUNDLE_IDENTIFIER"]
+            profile = profiles[bundle_id]
+            abort "Target #{target.name} builds bundle id #{bundle_id.inspect}, which is neither #{profiles.keys.join(' nor ')}." unless profile
+
+            settings["CODE_SIGN_STYLE"] = "Manual"
+            settings["DEVELOPMENT_TEAM"] = ENV.fetch("APPLE_TEAM_ID")
+            settings["PROVISIONING_PROFILE_SPECIFIER"] = profile
+            settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+            # Flutter's template pins "iPhone Developer" for device SDKs through
+            # a more specific `[sdk=iphoneos*]` key. Set the same key on the
+            # target so it cannot be shadowed.
+            settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "Apple Distribution"
+            configured << "#{target.name} (#{bundle_id}) -> #{profile}"
+          end
+
+          project.build_configurations.each do |config|
+            next unless config.name == "Release"
+            if config.build_settings.key?("CODE_SIGN_IDENTITY[sdk=iphoneos*]")
+              config.build_settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "Apple Distribution"
+            end
+          end
+
+          project.save
+          puts "Configured manual signing (Release), team #{ENV.fetch('APPLE_TEAM_ID')}:"
+          configured.each { |line| puts "  #{line}" }
+          RUBY
+
+      - name: Write export options
+        env:
+          APP_PROFILE_NAME: ${{ steps.signing.outputs.app_profile_name }}
+          ISLAND_PROFILE_NAME: ${{ steps.signing.outputs.island_profile_name }}
+        run: |
+          set -euo pipefail
+
+          # Written with PlistBuddy so the profile names are escaped correctly.
+          # manageAppVersionAndBuildNumber is false so Xcode does not rewrite
+          # the build number we derived from App Store Connect.
+          options="$RUNNER_TEMP/ExportOptions.plist"
+          rm -f "$options"
+          pb() { /usr/libexec/PlistBuddy -c "$1" "$options"; }
+          pb "Add :method string app-store-connect"
+          pb "Add :destination string export"
+          pb "Add :teamID string ${APPLE_TEAM_ID}"
+          pb "Add :signingStyle string manual"
+          pb "Add :signingCertificate string Apple Distribution"
+          pb "Add :provisioningProfiles dict"
+          pb "Add :provisioningProfiles:${IOS_BUNDLE_ID} string ${APP_PROFILE_NAME}"
+          pb "Add :provisioningProfiles:${IOS_ISLAND_BUNDLE_ID} string ${ISLAND_PROFILE_NAME}"
+          pb "Add :uploadSymbols bool true"
+          pb "Add :manageAppVersionAndBuildNumber bool false"
+          plutil -lint "$options"
+          echo "EXPORT_OPTIONS=$options" >> "$GITHUB_ENV"
+
+      # `flutter build ipa` runs pod install, then `xcodebuild archive` (which
+      # compiles the Rust engine through build_rust.sh in Release), then
+      # exports with the options above. --build-name and --build-number are
+      # written into FLUTTER_BUILD_NAME / FLUTTER_BUILD_NUMBER, which the app
+      # and the Live Activity extension both read, so their versions match.
+      - name: Build the IPA
+        working-directory: apps/mobile
+        env:
+          BUILD_NAME: ${{ steps.version.outputs.version_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          flutter build ipa --release \
+            --build-name "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER" \
+            --export-options-plist "$EXPORT_OPTIONS"
+
+      - name: Locate the IPA
+        id: export
+        run: |
+          set -euo pipefail
+          ipa_path="$(find apps/mobile/build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [[ -z "$ipa_path" ]]; then
+            echo "::error::flutter build ipa finished but no .ipa was produced."
+            ls -la apps/mobile/build/ios/ipa || true
+            exit 1
+          fi
+          echo "ipa_path=$ipa_path" >> "$GITHUB_OUTPUT"
+          echo "Exported $ipa_path"
+
+      # Proves the binary carries the identity, version and build number this
+      # run computed, for both the app and its Live Activity extension, before
+      # anything is uploaded under them.
+      - name: Verify IPA bundle ids, version and build number
+        env:
+          IPA_PATH: ${{ steps.export.outputs.ipa_path }}
+          EXPECTED_BUILD: ${{ steps.version.outputs.build_number }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+
+          failed=0
+          check_plist() {
+            # $1 = label, $2 = zip entry, $3 = expected bundle id
+            local label="$1" entry="$2" expected_id="$3"
+            if [[ -z "$entry" ]]; then
+              echo "::error::Could not find the ${label} Info.plist inside the IPA."
+              failed=1
+              return
+            fi
+            local plist="$RUNNER_TEMP/ipa-${label}-Info.plist"
+            unzip -p "$IPA_PATH" "$entry" > "$plist"
+            local id build version
+            id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+            build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
+            version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+            echo "IPA ${label}: ${id} v${version} (build ${build})"
+            if [[ "$id" != "$expected_id" ]]; then
+              echo "::error::IPA ${label} bundle id is '${id}', expected '${expected_id}'."
+              failed=1
+            fi
+            if [[ "$build" != "$EXPECTED_BUILD" ]]; then
+              echo "::error::IPA ${label} CFBundleVersion is '${build}', expected '${EXPECTED_BUILD}' (from App Store Connect)."
+              failed=1
+            fi
+            if [[ "$version" != "$EXPECTED_VERSION" ]]; then
+              echo "::error::IPA ${label} CFBundleShortVersionString is '${version}', expected '${EXPECTED_VERSION}' (pubspec.yaml)."
+              failed=1
+            fi
+          }
+
+          entries="$(unzip -Z1 "$IPA_PATH")"
+          app_entry="$(grep -E '^Payload/[^/]+\.app/Info\.plist$' <<< "$entries" | head -n 1 || true)"
+          ext_entry="$(grep -E '^Payload/[^/]+\.app/PlugIns/[^/]+\.appex/Info\.plist$' <<< "$entries" | head -n 1 || true)"
+          check_plist app "$app_entry" "$IOS_BUNDLE_ID"
+          check_plist extension "$ext_entry" "$IOS_ISLAND_BUNDLE_ID"
+          exit "$failed"
+
+      # Kept in case the upload step fails partway, so the exact IPA can be
+      # sent again without a rebuild.
+      - name: Upload IPA artifact to GitHub
+        uses: actions/upload-artifact@v7
+        with:
+          name: anvil-ios-${{ github.sha }}
+          path: ${{ steps.export.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload to App Store Connect (TestFlight)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          IPA_PATH: ${{ steps.export.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+
+          # altool finds the key by name in this directory. decodeKey accepts
+          # the secret as raw PEM or base64, same as the preflight script. The
+          # helper is a Node script, so Node is required on this runner.
+          key_dir="$HOME/.appstoreconnect/private_keys"
+          key_file="$key_dir/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$key_dir"
+          (umask 077 && node --input-type=module \
+            -e "import { decodeKey } from './scripts/ios-asc.mjs'; process.stdout.write(decodeKey(process.env.ASC_KEY_P8))" \
+            > "$key_file")
+          chmod 600 "$key_file"
+
+          # altool can exit 0 while printing an upload error, so the exit
+          # status alone is not trusted. The log is checked as well.
+          log="$RUNNER_TEMP/altool.log"
+          status=0
+          xcrun altool --upload-app --type ios \
+            --file "$IPA_PATH" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$log" || status=$?
+
+          if [[ "$status" -ne 0 ]] || grep -Eq 'UPLOAD FAILED|^[[:space:]]*(\*\*\* )?(Error|ERROR):' "$log"; then
+            echo "::error::altool reported an error uploading to App Store Connect (exit status ${status}). See the log above."
+            exit 1
+          fi
+
+          echo "Upload to App Store Connect finished."
+
+      - name: Write release summary
+        if: ${{ success() }}
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          {
+            echo "### iOS release build: Anvil"
+            echo
+            echo "- Version: \`${VERSION_NAME}\`"
+            echo "- Build number: \`${BUILD_NUMBER}\` (App Store Connect highest + 1)"
+            echo "- Uploaded to App Store Connect: yes"
+            echo "- Bundle id: \`${IOS_BUNDLE_ID}\` (extension \`${IOS_ISLAND_BUNDLE_ID}\`)"
+            echo
+            echo "TestFlight processing takes a while after the upload: the build shows up in App Store Connect as Processing first, and testers only see it once Apple has finished."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Always runs, success or not: nothing from the signing material should
+      # outlive the job. Hosted runners are discarded anyway, so this is for
+      # self-hosted runners and defence in depth. Every command is best-effort.
+      - name: Remove signing material
+        if: ${{ always() }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          if [[ -n "${ANVIL_KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$ANVIL_KEYCHAIN_PATH" || true
+          fi
+          if [[ -n "${ANVIL_PROFILE_PATHS:-}" ]]; then
+            IFS=';' read -r -a paths <<< "$ANVIL_PROFILE_PATHS"
+            for path in "${paths[@]}"; do
+              [[ -n "$path" ]] && rm -f "$path"
+            done
+          fi
+          if [[ -n "$ASC_KEY_ID" ]]; then
+            rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          fi
+          rm -f "$RUNNER_TEMP/anvil-distribution.p12" \
+            "$RUNNER_TEMP"/anvil-*.mobileprovision \
+            "$RUNNER_TEMP"/anvil-*.plist
+          echo "Signing material removed."
+
+      # Optional: runs only when DISCORD_BUILD_WEBHOOK_URL is set.
+      - name: Notify Discord
+        if: ${{ always() && (success() || failure()) }}
+        continue-on-error: true
+        env:
+          DISCORD_BUILD_WEBHOOK_URL: ${{ secrets.DISCORD_BUILD_WEBHOOK_URL }}
+          STATUS: ${{ job.status }}
+          RELEASE_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          RELEASE_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          SHORT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ -z "$DISCORD_BUILD_WEBHOOK_URL" ]]; then
+            echo "DISCORD_BUILD_WEBHOOK_URL not set, skipping notification."
+            exit 0
+          fi
+
+          # $'\n' is a real newline: a plain "\n" in a double-quoted bash
+          # string is just backslash-n, which Discord renders literally.
+          if [[ "$STATUS" == "success" ]]; then
+            headline="🍎 **Anvil iOS build uploaded to App Store Connect**"
+            tail_note=$'\n'"TestFlight still has to finish Apple's processing before testers see it."
+            message="${headline}"$'\n'"Version: v${RELEASE_VERSION_NAME} (build ${RELEASE_BUILD_NUMBER})${tail_note}"
+          else
+            message="⚠️ **Anvil iOS release failed**"
+          fi
+
+          message="${message}"$'\n'"Commit: \`${SHORT_SHA:0:7}\`"$'\n'"Run: ${RUN_URL}"
+          curl --fail --silent --show-error \
+            -H "Content-Type: application/json" \
+            -d "$(node -e "console.log(JSON.stringify({content: process.argv[1]}))" "$message")" \
+            "$DISCORD_BUILD_WEBHOOK_URL"
