@@ -3,7 +3,7 @@ description: >-
   Anvil — offline-first, end-to-end encrypted local voice rooms.
   Flutter shell over the anvil-core Rust protocol engine.
 publish_to: none
-version: 0.1.0+2
+version: 1.0.0+1
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
